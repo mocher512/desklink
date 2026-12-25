@@ -31,6 +31,9 @@ if sys.platform == "win32":
     ])
 else:
     hiddenimports.extend([
+        "dbus_fast",
+        "dbus_fast.aio",
+        "dbus_fast.service",
         "pystray._appindicator",
         "pystray._xorg",
     ])

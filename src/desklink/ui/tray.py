@@ -123,6 +123,7 @@ class TrayController:
         self._on_open_advanced = on_open_advanced
         self._on_quit = on_quit
         self._icon = None
+        self._sni = None
         self._stop_event = threading.Event()
         self._scroll_lock = threading.Lock()
         self._scroll_pending: dict[str, Optional[int]] = {"val": None}
@@ -292,33 +293,75 @@ class TrayController:
         threading.Thread(target=_hook_thread, daemon=True, name="DeskLinkScrollHook").start()
 
     def update(self) -> None:
+        if self._sni is not None and self._sni.visible:
+            try:
+                img, tip = self._build_icon_and_tip()
+                self._sni.update(img, tip)
+            except Exception:
+                pass
+            return
         if self._icon is None or not getattr(self._icon, "visible", False):
             return
         try:
-            tv_only = bool((self.cfg.get("tv_mqtt_prefix") or "").strip()) and not self.state["has_laptop"] and not self.state["has_ext"]
-            cal_active = is_brightness_calibration_active(self.brightness.calibration())
-            bri = self.state["tv_contrast"] if tv_only else (
-                self.state["bri_all"] if (cal_active or not self.state["has_ext"]) else self.state["bri_ext"]
-            )
-            self._icon.icon = make_tray_image(
-                bri,
-                self.state["mqtt_connected"],
-                self.state["auto_brightness"],
-                self.state["lg32_sync"],
-                self.state["ambilight_on"] if self.ambilight.enabled else False,
-            )
-            ha_str = "Online" if self.state["mqtt_connected"] else "OFFLINE"
-            auto_str = "A:WL" if self.state["auto_brightness"] else "A:WYL"
-            sync_str = "S:WL" if self.state["lg32_sync"] else "S:WYL"
-            tip = (
-                f"DeskLink ({ha_str} | {auto_str} {sync_str}) | Jasn:{bri}% Glos:{self.state['volume']}% | "
-                f"CPU:{self.state['cpu']:.0f}% RAM:{self.state['ram']:.0f}% GPU:{self.state['gpu']:.0f}%"
-            )
-            self._icon.title = tip[:124]
+            img, tip = self._build_icon_and_tip()
+            self._icon.icon = img
+            self._icon.title = tip
         except Exception:
             pass
 
+    def _build_icon_and_tip(self) -> tuple[Image.Image, str]:
+        tv_only = bool((self.cfg.get("tv_mqtt_prefix") or "").strip()) and not self.state["has_laptop"] and not self.state["has_ext"]
+        cal_active = is_brightness_calibration_active(self.brightness.calibration())
+        bri = self.state["tv_contrast"] if tv_only else (
+            self.state["bri_all"] if (cal_active or not self.state["has_ext"]) else self.state["bri_ext"]
+        )
+        img = make_tray_image(
+            bri,
+            self.state["mqtt_connected"],
+            self.state["auto_brightness"],
+            self.state["lg32_sync"],
+            self.state["ambilight_on"] if self.ambilight.enabled else False,
+        )
+        ha_str = "Online" if self.state["mqtt_connected"] else "OFFLINE"
+        auto_str = "A:WL" if self.state["auto_brightness"] else "A:WYL"
+        sync_str = "S:WL" if self.state["lg32_sync"] else "S:WYL"
+        tip = (
+            f"DeskLink ({ha_str} | {auto_str} {sync_str}) | Jasn:{bri}% Glos:{self.state['volume']}% | "
+            f"CPU:{self.state['cpu']:.0f}% RAM:{self.state['ram']:.0f}% GPU:{self.state['gpu']:.0f}%"
+        )
+        return img, tip[:124]
+
+    def _open_touchpad_browser(self) -> None:
+        port = int(self.cfg.get("remote_port", 8765))
+        host = self.state.get("ip") or "127.0.0.1"
+        webbrowser.open(f"http://{host}:{port}")
+
+    def _handle_linux_scroll(self, delta: int) -> None:
+        step = 5 if delta > 0 else -5
+        nxt = max(0, min(100, int(self.state["bri_all"]) + step))
+        self.brightness.set_brightness_target("all", nxt)
+
     def run(self) -> None:
+        # On Linux prefer native D-Bus StatusNotifierItem (crisp RGBA icon + native Wayland scroll!)
+        if sys.platform != "win32":
+            try:
+                from desklink.ui.linux_sni import LinuxStatusNotifierTray
+
+                img, tip = self._build_icon_and_tip()
+                self._sni = LinuxStatusNotifierTray(
+                    title=tip,
+                    initial_image=img,
+                    on_activate=self._on_open_popup,
+                    on_secondary_activate=self._toggle_auto_and_ambient,
+                    on_scroll=self._handle_linux_scroll,
+                    on_context_menu=lambda _x, _y: self._on_open_settings(),
+                )
+                self._sni.run()
+                return
+            except Exception as ex:
+                log.warning("Native D-Bus StatusNotifierItem unavailable (%s) — falling back to pystray", ex)
+                self._sni = None
+
         import pystray
 
         def _bg(fn, *args):
@@ -358,6 +401,7 @@ class TrayController:
             )
 
         items.extend([
+            pystray.MenuItem("🌐 Otwórz Touchpad w przeglądarce (:8765)", lambda i, it: self._open_touchpad_browser()),
             pystray.MenuItem("Opcje zaawansowane (Monitor DDC/CI)...", lambda i, it: self._on_open_advanced()),
             pystray.MenuItem("Ustawienia (MQTT / Czujniki / Ambilight)...", lambda i, it: self._on_open_settings()),
             pystray.Menu.SEPARATOR,
@@ -405,6 +449,11 @@ class TrayController:
 
     def stop(self) -> None:
         self._stop_event.set()
+        if self._sni is not None:
+            try:
+                self._sni.stop()
+            except Exception:
+                pass
         if self._icon is not None:
             try:
                 self._icon.stop()

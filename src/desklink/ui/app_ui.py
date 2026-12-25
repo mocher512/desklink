@@ -631,10 +631,21 @@ class UiController:
                 daemon=True,
             ).start()
 
+        def _open_touchpad():
+            port = int(cfg.get("remote_port", 8765))
+            host = self.state.get("ip") or "127.0.0.1"
+            webbrowser.open(f"http://{host}:{port}")
+
+        gen_btns = tk.Frame(tab_gen, bg=APPLE_BG)
+        gen_btns.pack(fill="x", padx=10, pady=(8, 6))
         make_apple_btn(
-            tab_gen, "🔔 Testuj powiadomienie + dźwięk", _test_notify,
+            gen_btns, f"🌐 Otwórz Touchpad (:{cfg.get('remote_port', 8765)})", _open_touchpad,
+            bg=APPLE_CARD, fg=APPLE_BLUE, font=(UI_FONT_SEMI, 9), padx=10, pady=6,
+        ).pack(side="left", padx=(0, 6))
+        make_apple_btn(
+            gen_btns, "🔔 Testuj powiadomienie + dźwięk", _test_notify,
             bg=APPLE_CARD, fg=APPLE_CYAN, font=(UI_FONT_SEMI, 9), padx=10, pady=6,
-        ).pack(anchor="w", padx=10, pady=(8, 6))
+        ).pack(side="left")
 
         # === TAB 2: Interactive Sensor Picker ("Sprawdź dostępne parametry") ===
         top_s = tk.Frame(tab_sens, bg=APPLE_BG)

@@ -123,8 +123,9 @@ def get_monitor_brightness(mon: MonitorInfo) -> Optional[int]:
     try:
         import screen_brightness_control as sbc
 
+        logging.getLogger("screen_brightness_control").setLevel(logging.CRITICAL)
         if "vcp" in mon.method:
-            v = sbc.windows.VCP.get_brightness(display=mon.index, max_tries=4)
+            v = sbc.windows.VCP.get_brightness(display=mon.index, max_tries=2)
         else:
             v = sbc.get_brightness(display=mon.index, method=mon.method)
         return int(v[0] if isinstance(v, list) else v)
