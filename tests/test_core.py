@@ -155,6 +155,7 @@ class TestAmbilightLazy(unittest.TestCase):
         self.assertFalse(state["ambilight_running"])
 
 
+@unittest.skipIf(sys.platform == "win32", "Linux sysfs paths (intel-rapl:0) are POSIX-only")
 class TestLinuxSysfsTelemetry(unittest.TestCase):
     def test_mock_hwmon_rapl_battery_drm(self):
         with tempfile.TemporaryDirectory() as td:

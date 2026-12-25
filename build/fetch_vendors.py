@@ -39,10 +39,14 @@ def _download(url: str, dest: Path) -> None:
 
 def fetch_lhm() -> None:
     rel = _github_get_json(LHM_API)
-    asset = next(
-        (a for a in rel.get("assets", []) if a["name"].lower().endswith(".zip") and "net472" in a["name"].lower()),
-        None,
-    ) or next((a for a in rel.get("assets", []) if a["name"].lower().endswith(".zip")), None)
+    assets = [a for a in rel.get("assets", []) if a["name"].lower().endswith(".zip")]
+    # Prefer classic .NET Framework 4.7.2 build (LibreHardwareMonitor.zip / net472) over .NET 8/9/10
+    asset = (
+        next((a for a in assets if a["name"].lower() == "librehardwaremonitor.zip"), None)
+        or next((a for a in assets if "net472" in a["name"].lower()), None)
+        or next((a for a in assets if ".net." not in a["name"].lower() and "net8" not in a["name"].lower() and "net9" not in a["name"].lower() and "net10" not in a["name"].lower()), None)
+        or (assets[0] if assets else None)
+    )
     if not asset:
         raise RuntimeError("Could not find LibreHardwareMonitor zip asset in latest release")
 
@@ -54,7 +58,7 @@ def fetch_lhm() -> None:
         with zipfile.ZipFile(zpath) as zf:
             for member in zf.namelist():
                 base = Path(member).name
-                if base in ("LibreHardwareMonitorLib.dll", "HidSharp.dll"):
+                if base.lower().endswith(".dll") and "/" not in member.strip("/"):
                     with zf.open(member) as src, open(out_dir / base, "wb") as dst:
                         shutil.copyfileobj(src, dst)
                     print(f"  Extracted {base} -> {out_dir / base}")

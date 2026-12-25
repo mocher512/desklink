@@ -76,6 +76,9 @@ class LhmBridge:
                 self._clr_loaded = True
             import clr  # type: ignore
 
+            dll_dir = str(dll.parent)
+            if dll_dir not in sys.path:
+                sys.path.insert(0, dll_dir)
             clr.AddReference(str(dll))
             self._dll_loaded = True
             self._last_error = ""

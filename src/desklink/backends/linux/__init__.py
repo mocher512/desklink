@@ -1,7 +1,10 @@
 """Linux platform backend implementation (100% native kernel telemetry + Wayland/X11)."""
 from __future__ import annotations
 
-import fcntl
+try:
+    import fcntl
+except ImportError:  # Windows test runner
+    fcntl = None  # type: ignore
 import logging
 import os
 import shutil
