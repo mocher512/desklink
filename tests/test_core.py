@@ -7,11 +7,11 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
-from desklink.ambilight import HyperHDRManager, build_hyperhdr_device_config
+from desklink.ambilight import HyperHDRManager, WledDevice, build_hyperhdr_device_config, discover_wled_devices
 from desklink.backends.base import NotificationRequest, PlatformBackend
 from desklink.backends.linux.telemetry import RaplReader, read_battery_power, read_drm_gpu, read_hwmon
 from desklink.backends.windows.display import parse_ddc_vcp_caps
@@ -199,6 +199,23 @@ class TestAmbilightLazy(unittest.TestCase):
         self.assertTrue(ip_cfg["restoreOriginalState"])
 
         self.assertIsNone(build_hyperhdr_device_config("webui"))
+
+    def test_wled_discovery_filters_valid_devices(self):
+        with (
+            patch("desklink.ambilight._mdns_query_wled_ips", return_value={"192.168.1.50"}),
+            patch("desklink.ambilight._arp_table_ips", return_value={"192.168.1.51"}),
+            patch(
+                "desklink.ambilight.probe_wled_ip",
+                side_effect=lambda ip, timeout=0.55: WledDevice(ip=ip, name="LG32", led_count=64, version="0.14.4")
+                if ip == "192.168.1.50"
+                else None,
+            ),
+        ):
+            devs = discover_wled_devices(timeout=0.1)
+            self.assertEqual(len(devs), 1)
+            self.assertEqual(devs[0].ip, "192.168.1.50")
+            self.assertEqual(devs[0].led_count, 64)
+            self.assertIn("LG32", devs[0].label)
 
 
 @unittest.skipIf(sys.platform == "win32", "Linux sysfs paths (intel-rapl:0) are POSIX-only")

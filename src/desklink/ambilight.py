@@ -8,10 +8,15 @@ Supports:
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
 import json
 import logging
 import random
+import re
 import shutil
+import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -45,6 +50,118 @@ SOLID_COLOR_PRESETS: dict[str, tuple[int, int, int]] = {
     "Czerwony": (255, 35, 20),
     "Zielony": (35, 220, 75),
 }
+
+
+@dataclass(frozen=True)
+class WledDevice:
+    ip: str
+    name: str
+    led_count: int
+    version: str = ""
+
+    @property
+    def label(self) -> str:
+        return f"{self.ip} — {self.name} ({self.led_count} LED)"
+
+
+def _mdns_query_wled_ips(timeout: float = 1.2) -> set[str]:
+    """Send a lightweight pure-Python mDNS PTR query for _wled._tcp.local and collect responder IPs."""
+    ips: set[str] = set()
+    # Minimal DNS query packet: ID=0, Flags=0, QDCOUNT=1, QNAME=_wled._tcp.local, QTYPE=PTR(12), QCLASS=IN(1)
+    qname = b"\x05_wled\x04_tcp\x05local\x00"
+    packet = struct.pack("!HHHHHH", 0, 0, 1, 0, 0, 0) + qname + struct.pack("!HH", 12, 1)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.settimeout(0.25)
+        sock.sendto(packet, ("224.0.0.251", 5353))
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                data, addr = sock.recvfrom(4096)
+                if addr and addr[0]:
+                    ips.add(addr[0])
+                # Also extract any A-records (4 bytes after 0x0001 0x0001 / 0x8001) or simple IPv4s if present
+                for m in re.finditer(rb"\x00\x01[\x00\x80]\x01.{4}\x00\x04(.{4})", data, re.DOTALL):
+                    ip_str = socket.inet_ntoa(m.group(1))
+                    if not ip_str.startswith(("127.", "0.", "224.")):
+                        ips.add(ip_str)
+            except socket.timeout:
+                continue
+            except Exception:
+                break
+    except Exception:
+        pass
+    finally:
+        try:
+            sock.close()
+        except Exception:
+            pass
+    return ips
+
+
+def _arp_table_ips() -> set[str]:
+    """Read local ARP cache IPs (fast, zero-dependency) as a fallback when mDNS is blocked."""
+    ips: set[str] = set()
+    try:
+        if sys.platform == "win32":
+            res = subprocess.run(
+                ["arp", "-a"],
+                capture_output=True, text=True, timeout=2.0, check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+            )
+            for m in re.finditer(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b", res.stdout):
+                ip = m.group(1)
+                if ip.startswith(("192.168.", "10.", "172.")) and not ip.endswith((".0", ".255")):
+                    ips.add(ip)
+        else:
+            arp_path = Path("/proc/net/arp")
+            if arp_path.exists():
+                for line in arp_path.read_text(encoding="utf-8", errors="ignore").splitlines()[1:]:
+                    parts = line.split()
+                    if len(parts) >= 4 and parts[2] != "0x0":
+                        ip = parts[0]
+                        if ip.startswith(("192.168.", "10.", "172.")):
+                            ips.add(ip)
+    except Exception:
+        pass
+    return ips
+
+
+def probe_wled_ip(ip: str, timeout: float = 0.6) -> Optional[WledDevice]:
+    """Verify if an IP responds to WLED /json/info and extract device name & LED count."""
+    url = f"http://{ip}/json/info"
+    try:
+        req = urllib.request.Request(url, headers={"Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if resp.status != 200:
+                return None
+            data = json.loads(resp.read(32768).decode("utf-8", errors="ignore"))
+        if not isinstance(data, dict) or "leds" not in data or "ver" not in data:
+            return None
+        leds = data.get("leds") or {}
+        count = int(leds.get("count", 60) or 60)
+        name = str(data.get("name") or "WLED").strip()
+        ver = str(data.get("ver") or "").strip()
+        return WledDevice(ip=ip, name=name, led_count=count, version=ver)
+    except Exception:
+        return None
+
+
+def discover_wled_devices(timeout: float = 1.2) -> list[WledDevice]:
+    """Discover WLED controllers on LAN via mDNS (_wled._tcp.local) + ARP cache /json/info probe."""
+    candidates = _mdns_query_wled_ips(timeout=timeout) | _arp_table_ips()
+    if not candidates:
+        return []
+    found: list[WledDevice] = []
+    with ThreadPoolExecutor(max_workers=min(24, len(candidates))) as ex:
+        futs = {ex.submit(probe_wled_ip, ip, 0.55): ip for ip in sorted(candidates)}
+        for fut in as_completed(futs):
+            dev = fut.result()
+            if dev is not None:
+                found.append(dev)
+    found.sort(key=lambda d: (d.name.lower(), d.ip))
+    return found
 
 
 def list_serial_ports() -> list[str]:

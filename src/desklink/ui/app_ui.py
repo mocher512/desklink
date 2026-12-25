@@ -11,7 +11,7 @@ import webbrowser
 from pathlib import Path
 from typing import Callable, Optional
 
-from desklink.ambilight import AMBILIGHT_MODES, HyperHDRManager, find_hyperhdr_binary, list_serial_ports
+from desklink.ambilight import AMBILIGHT_MODES, HyperHDRManager, discover_wled_devices, find_hyperhdr_binary, list_serial_ports
 from desklink.backends.base import NotificationRequest, PlatformBackend, SensorProbeItem
 from desklink.brightness import BrightnessController, map_brightness
 from desklink.config import get_app_dir, load_config, save_config
@@ -804,9 +804,52 @@ class UiController:
         ip_row = tk.Frame(tr_card, bg=APPLE_CARD)
         ip_row.pack(fill="x", padx=10, pady=(2, 8))
         tk.Label(ip_row, text="IP WLED:", fg=APPLE_SUB, bg=APPLE_CARD, font=(UI_FONT, 8), width=11, anchor="w").pack(side="left")
-        tk.Entry(ip_row, textvariable=v_ambi_ip, bg=APPLE_ELEV, fg=APPLE_TEXT, insertbackground=APPLE_TEXT, relief="flat", width=16, font=(UI_FONT, 9)).pack(side="left", padx=(0, 12))
-        tk.Label(ip_row, text="Liczba LED:", fg=APPLE_SUB, bg=APPLE_CARD, font=(UI_FONT, 8)).pack(side="left", padx=(0, 4))
-        tk.Entry(ip_row, textvariable=v_ambi_leds, bg=APPLE_ELEV, fg=APPLE_TEXT, insertbackground=APPLE_TEXT, relief="flat", width=6, font=(UI_FONT, 9)).pack(side="left")
+        wled_found_map: dict[str, tuple[str, int]] = {}
+        ip_combo = ttk.Combobox(ip_row, textvariable=v_ambi_ip, width=22)
+        ip_combo.pack(side="left", padx=(0, 6))
+
+        def _on_wled_selected(_e=None):
+            sel = v_ambi_ip.get().strip()
+            if sel in wled_found_map:
+                ip_val, led_cnt = wled_found_map[sel]
+                v_ambi_ip.set(ip_val)
+                v_ambi_leds.set(str(led_cnt))
+                v_ambi_tr.set("ip")
+
+        ip_combo.bind("<<ComboboxSelected>>", _on_wled_selected)
+
+        def _scan_wled():
+            status_lbl.config(text="Skanowanie sieci LAN w poszukiwaniu WLED (mDNS + HTTP)...", fg=APPLE_CYAN)
+
+            def _bg():
+                devs = discover_wled_devices(timeout=1.2)
+
+                def _apply():
+                    wled_found_map.clear()
+                    labels = []
+                    for d in devs:
+                        wled_found_map[d.label] = (d.ip, d.led_count)
+                        labels.append(d.label)
+                    ip_combo["values"] = labels
+                    if devs:
+                        if not v_ambi_ip.get().strip():
+                            v_ambi_ip.set(devs[0].ip)
+                            v_ambi_leds.set(str(devs[0].led_count))
+                        status_lbl.config(
+                            text=f"Wykryto {len(devs)} WLED: {', '.join(d.name + ' (' + d.ip + ')' for d in devs)}",
+                            fg=APPLE_GREEN,
+                        )
+                    else:
+                        status_lbl.config(text="Nie wykryto urządzeń WLED w sieci lokalnej.", fg=APPLE_AMBER)
+
+                if self._settings_root is not None:
+                    win.after(0, _apply)
+
+            threading.Thread(target=_bg, daemon=True).start()
+
+        make_apple_btn(ip_row, "🔍 Wykryj WLED", _scan_wled, bg=APPLE_ELEV, font=(UI_FONT_SEMI, 8), padx=6, pady=2).pack(side="left", padx=(0, 8))
+        tk.Label(ip_row, text="LED:", fg=APPLE_SUB, bg=APPLE_CARD, font=(UI_FONT, 8)).pack(side="left", padx=(0, 4))
+        tk.Entry(ip_row, textvariable=v_ambi_leds, bg=APPLE_ELEV, fg=APPLE_TEXT, insertbackground=APPLE_TEXT, relief="flat", width=5, font=(UI_FONT, 9)).pack(side="left")
 
         def _apply_led_transport_live():
             self.cfg["ambilight_transport"] = v_ambi_tr.get().strip()
