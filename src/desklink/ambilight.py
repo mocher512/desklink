@@ -47,6 +47,75 @@ SOLID_COLOR_PRESETS: dict[str, tuple[int, int, int]] = {
 }
 
 
+def list_serial_ports() -> list[str]:
+    """List available USB serial ports (COM* on Windows, /dev/ttyUSB* & /dev/ttyACM* on Linux) with zero extra deps."""
+    ports: list[str] = []
+    if sys.platform == "win32":
+        try:
+            import winreg
+
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DEVICEMAP\SERIALCOMM") as key:
+                idx = 0
+                while True:
+                    try:
+                        _, val, _ = winreg.EnumValue(key, idx)
+                        if val and str(val) not in ports:
+                            ports.append(str(val))
+                        idx += 1
+                    except OSError:
+                        break
+        except Exception:
+            pass
+        ports.sort(key=lambda s: int(s[3:]) if s.upper().startswith("COM") and s[3:].isdigit() else 999)
+    else:
+        for pattern in ("/dev/ttyUSB*", "/dev/ttyACM*"):
+            for p in sorted(Path("/").glob(pattern.lstrip("/"))):
+                ports.append(str(p))
+    return ports
+
+
+def build_hyperhdr_device_config(
+    transport: str,
+    *,
+    usb_port: str = "",
+    baudrate: int = 115200,
+    wled_ip: str = "",
+    led_count: int = 60,
+) -> Optional[dict[str, Any]]:
+    """Build HyperHDR JSON-RPC `device` block for either USB Adalight or Wi-Fi WLED IP."""
+    t = (transport or "webui").strip().lower()
+    count = max(1, min(2000, int(led_count or 60)))
+    if t == "usb":
+        port = (usb_port or "").strip()
+        if not port:
+            return None
+        return {
+            "type": "adalight",
+            "output": port,
+            "rate": max(9600, int(baudrate or 115200)),
+            "hardwareLedCount": count,
+            "colorOrder": "rgb",
+            "latchTime": 0,
+            "rewriteTime": 1000,
+            "autoStart": True,
+        }
+    if t == "ip":
+        host = (wled_ip or "").strip()
+        if not host:
+            return None
+        return {
+            "type": "wled",
+            "output": host,
+            "hardwareLedCount": count,
+            "colorOrder": "rgb",
+            "restoreOriginalState": True,
+            "overwriteBrightness": False,
+            "rewriteTime": 1000,
+            "autoStart": True,
+        }
+    return None
+
+
 def find_hyperhdr_binary() -> Optional[Path]:
     """Locate bundled vendor/hyperhdr/hyperhdr(.exe) or fall back to system PATH."""
     exe_name = "hyperhdr.exe" if sys.platform == "win32" else "hyperhdr"
@@ -138,6 +207,19 @@ class HyperHDRClient:
         res = self.call({"command": "clear", "priority": priority, "tan": 1})
         return bool(res and res.get("success"))
 
+    def set_device_config(self, device_cfg: dict[str, Any]) -> bool:
+        """Apply LED output driver (USB Adalight or WLED IP) via HyperHDR JSON-RPC config API."""
+        res = self.call(
+            {
+                "command": "config",
+                "subcommand": "setconfig",
+                "config": {"device": device_cfg},
+                "tan": 1,
+            },
+            timeout=3.0,
+        )
+        return bool(res and res.get("success"))
+
 
 class HyperHDRManager:
     """Manages HyperHDR process lifecycle, presets/effects, brightness sync, and display-power auto-off."""
@@ -181,11 +263,44 @@ class HyperHDRManager:
         self._client = HyperHDRClient(port=self.port)
         self._stop_event.clear()
         ok = self._spawn_process()
-        if ok and (self._watchdog_thread is None or not self._watchdog_thread.is_alive()):
-            self._watchdog_thread = threading.Thread(
-                target=self._watchdog_loop, daemon=True, name="DeskLinkHyperHDR"
-            )
-            self._watchdog_thread.start()
+        if ok:
+            if self.cfg.get("ambilight_transport") in ("usb", "ip"):
+                threading.Thread(target=self._apply_transport_after_boot, daemon=True, name="DeskLinkHyperHDRCfg").start()
+            if self._watchdog_thread is None or not self._watchdog_thread.is_alive():
+                self._watchdog_thread = threading.Thread(
+                    target=self._watchdog_loop, daemon=True, name="DeskLinkHyperHDR"
+                )
+                self._watchdog_thread.start()
+        return ok
+
+    def _apply_transport_after_boot(self) -> None:
+        for _ in range(10):
+            if self._stop_event.is_set():
+                return
+            if self._client.get_server_info() is not None:
+                self.apply_transport_config()
+                return
+            time.sleep(0.8)
+
+    def apply_transport_config(self) -> bool:
+        """Push selected USB (Adalight) or WLED IP transport configuration to HyperHDR."""
+        if not self.enabled:
+            return False
+        transport = str(self.cfg.get("ambilight_transport") or "webui").strip().lower()
+        if transport == "webui":
+            return True
+        dev_cfg = build_hyperhdr_device_config(
+            transport,
+            usb_port=str(self.cfg.get("ambilight_usb_port") or ""),
+            baudrate=int(self.cfg.get("ambilight_usb_baudrate", 115200) or 115200),
+            wled_ip=str(self.cfg.get("ambilight_wled_ip") or ""),
+            led_count=int(self.cfg.get("ambilight_led_count", 60) or 60),
+        )
+        if dev_cfg is None:
+            log.warning("Cannot apply Ambilight transport=%s (missing USB port or WLED IP)", transport)
+            return False
+        ok = self._client.set_device_config(dev_cfg)
+        log.info("Applied HyperHDR LED transport=%s (%s) -> ok=%s", transport, dev_cfg.get("output"), ok)
         return ok
 
     def _spawn_process(self) -> bool:

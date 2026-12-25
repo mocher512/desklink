@@ -64,6 +64,11 @@ def default_config() -> dict[str, Any]:
         "ambilight_auto_resume": True,
         "ambilight_sync_brightness": True,
         "ambilight_mode": "Ekran (Ambilight)",
+        "ambilight_transport": "webui",  # "usb" (Adalight COM/tty), "ip" (WLED IP), or "webui" (manual)
+        "ambilight_usb_port": "",
+        "ambilight_usb_baudrate": 115200,
+        "ambilight_wled_ip": "",
+        "ambilight_led_count": 60,
         "bri_ext_offset": 0,
         "bri_ext_multiplier": 1.0,
         "bri_ext_min": 0,

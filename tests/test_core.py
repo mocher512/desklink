@@ -11,7 +11,7 @@ from unittest.mock import MagicMock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
-from desklink.ambilight import HyperHDRManager
+from desklink.ambilight import HyperHDRManager, build_hyperhdr_device_config
 from desklink.backends.base import NotificationRequest, PlatformBackend
 from desklink.backends.linux.telemetry import RaplReader, read_battery_power, read_drm_gpu, read_hwmon
 from desklink.backends.windows.display import parse_ddc_vcp_caps
@@ -185,6 +185,20 @@ class TestAmbilightLazy(unittest.TestCase):
         mgr.set_sync_brightness(False)
         mgr.on_screen_brightness_change(80)
         mgr._client.set_brightness.assert_not_called()
+
+    def test_usb_vs_ip_device_config_builder(self):
+        usb_cfg = build_hyperhdr_device_config("usb", usb_port="COM4", baudrate=500000, led_count=72)
+        self.assertEqual(usb_cfg["type"], "adalight")
+        self.assertEqual(usb_cfg["output"], "COM4")
+        self.assertEqual(usb_cfg["rate"], 500000)
+        self.assertEqual(usb_cfg["hardwareLedCount"], 72)
+
+        ip_cfg = build_hyperhdr_device_config("ip", wled_ip="192.168.1.155", led_count=60)
+        self.assertEqual(ip_cfg["type"], "wled")
+        self.assertEqual(ip_cfg["output"], "192.168.1.155")
+        self.assertTrue(ip_cfg["restoreOriginalState"])
+
+        self.assertIsNone(build_hyperhdr_device_config("webui"))
 
 
 @unittest.skipIf(sys.platform == "win32", "Linux sysfs paths (intel-rapl:0) are POSIX-only")

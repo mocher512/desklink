@@ -11,7 +11,7 @@ import webbrowser
 from pathlib import Path
 from typing import Callable, Optional
 
-from desklink.ambilight import AMBILIGHT_MODES, HyperHDRManager, find_hyperhdr_binary
+from desklink.ambilight import AMBILIGHT_MODES, HyperHDRManager, find_hyperhdr_binary, list_serial_ports
 from desklink.backends.base import NotificationRequest, PlatformBackend, SensorProbeItem
 from desklink.brightness import BrightnessController, map_brightness
 from desklink.config import get_app_dir, load_config, save_config
@@ -748,32 +748,95 @@ class UiController:
         v_ambi_off = tk.BooleanVar(master=win, value=bool(cfg.get("ambilight_auto_off_on_display_off", True)))
         v_ambi_res = tk.BooleanVar(master=win, value=bool(cfg.get("ambilight_auto_resume", True)))
         v_ambi_sync = tk.BooleanVar(master=win, value=bool(cfg.get("ambilight_sync_brightness", True)))
+        v_ambi_tr = tk.StringVar(master=win, value=str(cfg.get("ambilight_transport", "webui") or "webui"))
+        v_ambi_usb = tk.StringVar(master=win, value=str(cfg.get("ambilight_usb_port", "") or ""))
+        v_ambi_baud = tk.StringVar(master=win, value=str(cfg.get("ambilight_usb_baudrate", 115200)))
+        v_ambi_ip = tk.StringVar(master=win, value=str(cfg.get("ambilight_wled_ip", "") or ""))
+        v_ambi_leds = tk.StringVar(master=win, value=str(cfg.get("ambilight_led_count", 60)))
 
         bin_path = find_hyperhdr_binary()
         bin_txt = f"Znaleziono binarkę HyperHDR: {bin_path}" if bin_path else "Brak binarki vendor/hyperhdr (pobierz przez fetch_vendors.py lub paczkę Release)"
-        tk.Label(tab_ambi, text=bin_txt, fg=APPLE_GREEN if bin_path else APPLE_AMBER, bg=APPLE_BG, font=(UI_FONT, 8), wraplength=500, justify="left").pack(anchor="w", padx=10, pady=(10, 8))
+        tk.Label(tab_ambi, text=bin_txt, fg=APPLE_GREEN if bin_path else APPLE_AMBER, bg=APPLE_BG, font=(UI_FONT, 8), wraplength=540, justify="left").pack(anchor="w", padx=10, pady=(8, 4))
 
-        ttk.Checkbutton(tab_ambi, text="Włącz wbudowany Ambilight (HyperHDR) — gdy wyłączone: 0% CPU / 0 MB RAM", variable=v_ambi_en, style="DL.TCheckbutton").pack(anchor="w", padx=10, pady=3)
-        ttk.Checkbutton(tab_ambi, text="Łącz jasność podświetlenia LED z jasnością ekranu (Synchro)", variable=v_ambi_sync, style="DL.TCheckbutton").pack(anchor="w", padx=10, pady=3)
-        ttk.Checkbutton(tab_ambi, text="Automatycznie gaś LED-y przy wygaszeniu ekranu / uśpieniu", variable=v_ambi_off, style="DL.TCheckbutton").pack(anchor="w", padx=10, pady=3)
-        ttk.Checkbutton(tab_ambi, text="Automatycznie wznawiaj LED-y po wybudzeniu ekranu", variable=v_ambi_res, style="DL.TCheckbutton").pack(anchor="w", padx=10, pady=3)
+        ttk.Checkbutton(tab_ambi, text="Włącz wbudowany Ambilight (HyperHDR) — gdy wyłączone: 0% CPU / 0 MB RAM", variable=v_ambi_en, style="DL.TCheckbutton").pack(anchor="w", padx=10, pady=2)
+        ttk.Checkbutton(tab_ambi, text="Łącz jasność podświetlenia LED z jasnością ekranu (Synchro)", variable=v_ambi_sync, style="DL.TCheckbutton").pack(anchor="w", padx=10, pady=2)
+        ttk.Checkbutton(tab_ambi, text="Automatycznie gaś LED-y przy wygaszeniu ekranu / uśpieniu", variable=v_ambi_off, style="DL.TCheckbutton").pack(anchor="w", padx=10, pady=2)
+        ttk.Checkbutton(tab_ambi, text="Automatycznie wznawiaj LED-y po wybudzeniu ekranu", variable=v_ambi_res, style="DL.TCheckbutton").pack(anchor="w", padx=10, pady=2)
 
-        tk.Label(
-            tab_ambi,
-            text="Wskazówka: w WebUI HyperHDR (:8090) możesz wybrać kontroler WLED po Wi-Fi (IP) albo bezpośrednio po kablu USB (sterownik Adalight -> port COMx / /dev/ttyUSB0).",
-            fg=APPLE_SUB, bg=APPLE_BG, font=(UI_FONT, 8), wraplength=520, justify="left",
-        ).pack(anchor="w", padx=10, pady=(6, 4))
+        # LED Transport Card (USB COM Adalight vs Wi-Fi WLED IP vs WebUI)
+        tr_card = tk.Frame(tab_ambi, bg=APPLE_CARD, highlightthickness=1, highlightbackground=APPLE_BORDER)
+        tr_card.pack(fill="x", padx=10, pady=(8, 6))
+        tk.Label(tr_card, text="POŁĄCZENIE Z KONTROLEREM LED (WLED)", fg=APPLE_CYAN, bg=APPLE_CARD, font=(UI_FONT_SEMI, 8)).pack(anchor="w", padx=10, pady=(6, 4))
+
+        rrow = tk.Frame(tr_card, bg=APPLE_CARD)
+        rrow.pack(fill="x", padx=10, pady=(0, 6))
+        for val_tr, lbl_tr in (
+            ("usb", "🔌 USB (Adalight / COM)"),
+            ("ip", "📶 Wi-Fi / LAN (WLED IP)"),
+            ("webui", "⚙ Ręcznie w WebUI"),
+        ):
+            tk.Radiobutton(
+                rrow, text=lbl_tr, variable=v_ambi_tr, value=val_tr,
+                bg=APPLE_CARD, fg=APPLE_TEXT, selectcolor=APPLE_ELEV,
+                activebackground=APPLE_CARD, activeforeground=APPLE_TEXT, font=(UI_FONT, 8),
+            ).pack(side="left", padx=(0, 10))
+
+        usb_row = tk.Frame(tr_card, bg=APPLE_CARD)
+        usb_row.pack(fill="x", padx=10, pady=2)
+        tk.Label(usb_row, text="Port USB:", fg=APPLE_SUB, bg=APPLE_CARD, font=(UI_FONT, 8), width=11, anchor="w").pack(side="left")
+        usb_combo = ttk.Combobox(usb_row, textvariable=v_ambi_usb, values=list_serial_ports(), width=14)
+        usb_combo.pack(side="left", padx=(0, 6))
+
+        def _scan_ports():
+            pts = list_serial_ports()
+            usb_combo["values"] = pts
+            if pts and not v_ambi_usb.get().strip():
+                v_ambi_usb.set(pts[0])
+            status_lbl.config(
+                text=f"Wykryto porty USB: {', '.join(pts)}" if pts else "Nie wykryto żadnych portów COM / ttyUSB.",
+                fg=APPLE_GREEN if pts else APPLE_AMBER,
+            )
+
+        make_apple_btn(usb_row, "🔍 Wykryj", _scan_ports, bg=APPLE_ELEV, font=(UI_FONT_SEMI, 8), padx=6, pady=2).pack(side="left", padx=(0, 8))
+        tk.Label(usb_row, text="Baud:", fg=APPLE_SUB, bg=APPLE_CARD, font=(UI_FONT, 8)).pack(side="left", padx=(0, 4))
+        ttk.Combobox(usb_row, textvariable=v_ambi_baud, values=["115200", "500000", "1000000", "2000000"], width=9).pack(side="left")
+
+        ip_row = tk.Frame(tr_card, bg=APPLE_CARD)
+        ip_row.pack(fill="x", padx=10, pady=(2, 8))
+        tk.Label(ip_row, text="IP WLED:", fg=APPLE_SUB, bg=APPLE_CARD, font=(UI_FONT, 8), width=11, anchor="w").pack(side="left")
+        tk.Entry(ip_row, textvariable=v_ambi_ip, bg=APPLE_ELEV, fg=APPLE_TEXT, insertbackground=APPLE_TEXT, relief="flat", width=16, font=(UI_FONT, 9)).pack(side="left", padx=(0, 12))
+        tk.Label(ip_row, text="Liczba LED:", fg=APPLE_SUB, bg=APPLE_CARD, font=(UI_FONT, 8)).pack(side="left", padx=(0, 4))
+        tk.Entry(ip_row, textvariable=v_ambi_leds, bg=APPLE_ELEV, fg=APPLE_TEXT, insertbackground=APPLE_TEXT, relief="flat", width=6, font=(UI_FONT, 9)).pack(side="left")
+
+        def _apply_led_transport_live():
+            self.cfg["ambilight_transport"] = v_ambi_tr.get().strip()
+            self.cfg["ambilight_usb_port"] = v_ambi_usb.get().strip()
+            self.cfg["ambilight_usb_baudrate"] = int(v_ambi_baud.get().strip() or "115200")
+            self.cfg["ambilight_wled_ip"] = v_ambi_ip.get().strip()
+            self.cfg["ambilight_led_count"] = int(v_ambi_leds.get().strip() or "60")
+            disk = load_config(self._config_path)
+            for k in ("ambilight_transport", "ambilight_usb_port", "ambilight_usb_baudrate", "ambilight_wled_ip", "ambilight_led_count"):
+                disk[k] = self.cfg[k]
+            save_config(disk, self._config_path)
+            if self.ambilight.enabled:
+                ok = self.ambilight.apply_transport_config()
+                status_lbl.config(
+                    text="Zastosowano połączenie LED w HyperHDR!" if ok else "Zapisano w config.json (uruchom HyperHDR aby zastosować).",
+                    fg=APPLE_GREEN if ok else APPLE_AMBER,
+                )
+            else:
+                status_lbl.config(text="Zapisano ustawienia połączenia LED w config.json.", fg=APPLE_GREEN)
 
         p_row = tk.Frame(tab_ambi, bg=APPLE_BG)
-        p_row.pack(fill="x", padx=10, pady=8)
-        tk.Label(p_row, text="Port JSON-RPC / WebUI HyperHDR:", fg=APPLE_TEXT, bg=APPLE_BG, font=(UI_FONT, 9)).pack(side="left", padx=(0, 8))
-        tk.Entry(p_row, textvariable=v_ambi_port, bg=APPLE_CARD, fg=APPLE_TEXT, relief="flat", width=8, font=(UI_FONT, 9)).pack(side="left")
-
+        p_row.pack(fill="x", padx=10, pady=(2, 4))
+        tk.Label(p_row, text="Port WebUI HyperHDR:", fg=APPLE_TEXT, bg=APPLE_BG, font=(UI_FONT, 8)).pack(side="left", padx=(0, 6))
+        tk.Entry(p_row, textvariable=v_ambi_port, bg=APPLE_CARD, fg=APPLE_TEXT, relief="flat", width=7, font=(UI_FONT, 9)).pack(side="left", padx=(0, 10))
+        make_apple_btn(p_row, "Zastosuj USB/IP teraz", _apply_led_transport_live, bg=APPLE_BLUE, fg="#FFFFFF", font=(UI_FONT_SEMI, 8), padx=8, pady=4).pack(side="left", padx=(0, 6))
         make_apple_btn(
-            tab_ambi, "🌐 Otwórz konfigurator stref / WLED HyperHDR (WebUI)",
+            p_row, "🌐 WebUI :8090",
             lambda: webbrowser.open(f"http://127.0.0.1:{v_ambi_port.get().strip() or '8090'}"),
-            bg=APPLE_CARD, fg=APPLE_CYAN, font=(UI_FONT_SEMI, 9), padx=10, pady=6,
-        ).pack(anchor="w", padx=10, pady=6)
+            bg=APPLE_CARD, fg=APPLE_CYAN, font=(UI_FONT_SEMI, 8), padx=8, pady=4,
+        ).pack(side="right")
 
         def on_close():
             if self._settings_root is not None:
@@ -806,6 +869,11 @@ class UiController:
                     "ambilight_enabled": bool(v_ambi_en.get()),
                     "ambilight_port": ambi_port,
                     "ambilight_sync_brightness": bool(v_ambi_sync.get()),
+                    "ambilight_transport": v_ambi_tr.get().strip() or "webui",
+                    "ambilight_usb_port": v_ambi_usb.get().strip(),
+                    "ambilight_usb_baudrate": int(v_ambi_baud.get().strip() or "115200"),
+                    "ambilight_wled_ip": v_ambi_ip.get().strip(),
+                    "ambilight_led_count": int(v_ambi_leds.get().strip() or "60"),
                     "ambilight_auto_off_on_display_off": bool(v_ambi_off.get()),
                     "ambilight_auto_resume": bool(v_ambi_res.get()),
                     "sync_laptop_keys": bool(v_fn_sync.get()),
