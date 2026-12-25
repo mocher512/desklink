@@ -109,6 +109,7 @@ class BrightnessController:
         self._lock = threading.Lock()
         self._vcp_backoff_until: dict[str, float] = {}
         self.last_write_ts: float = 0.0
+        self.on_brightness_changed: Optional[Callable[[int], None]] = None
 
     def calibration(self) -> dict:
         return get_brightness_calibration(self.cfg)
@@ -272,6 +273,11 @@ class BrightnessController:
                     )
 
         self._on_ui_refresh()
+        if self.on_brightness_changed is not None:
+            try:
+                self.on_brightness_changed(self.state["bri_all"])
+            except Exception:
+                pass
         self._publish("brightness", str(self.state["bri_all"]), True)
         if self.state["has_laptop"]:
             self._publish("brightness_laptop", str(self.state["bri_laptop"]), True)
@@ -305,6 +311,11 @@ class BrightnessController:
                 if self._write_mon(m, new_ext):
                     self.state["bri_ext"] = new_ext
         self._on_ui_refresh()
+        if self.on_brightness_changed is not None:
+            try:
+                self.on_brightness_changed(self.state["bri_all"])
+            except Exception:
+                pass
         self._publish("brightness", str(self.state["bri_all"]), True)
         self._publish("brightness_laptop", str(self.state["bri_laptop"]), True)
         if self.state["has_ext"]:

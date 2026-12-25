@@ -12,7 +12,7 @@ from typing import Any, Callable, Optional
 import paho.mqtt.client as mqtt
 import psutil
 
-from desklink.ambilight import HyperHDRManager
+from desklink.ambilight import AMBILIGHT_MODES, HyperHDRManager
 from desklink.backends.base import PlatformBackend
 from desklink.brightness import BrightnessController, compute_circadian_brightness
 from desklink.config import resolve_identity
@@ -259,6 +259,16 @@ class MqttAgent:
                 "state_topic": f"{pfx}/ambilight_brightness", "command_topic": f"{pfx}/cmd/ambilight_brightness",
                 "min": 0, "max": 100, "step": 1, "unit_of_measurement": "%", "mode": "slider",
             })
+            disc("select", "ambilight_mode", {
+                "name": "Ambilight Tryb / Preset", "icon": "mdi:palette",
+                "state_topic": f"{pfx}/ambilight_mode", "command_topic": f"{pfx}/cmd/ambilight_mode",
+                "options": list(AMBILIGHT_MODES),
+            })
+            disc("switch", "ambilight_sync_brightness", {
+                "name": "Ambilight: Jasność z ekranem", "icon": "mdi:link-variant",
+                "state_topic": f"{pfx}/ambilight_sync_brightness", "command_topic": f"{pfx}/cmd/ambilight_sync_brightness",
+                "payload_on": "ON", "payload_off": "OFF",
+            })
             disc("button", "ambilight_restart", {
                 "name": "Ambilight Restart", "icon": "mdi:restart",
                 "command_topic": f"{pfx}/cmd/ambilight_restart", "payload_press": "PRESS",
@@ -267,6 +277,8 @@ class MqttAgent:
             remove_disc("switch", "ambilight")
             remove_disc("switch", "ambilight_grabber")
             remove_disc("number", "ambilight_brightness")
+            remove_disc("select", "ambilight_mode")
+            remove_disc("switch", "ambilight_sync_brightness")
             remove_disc("button", "ambilight_restart")
 
         for bid, bname, bicon in [
@@ -377,6 +389,10 @@ class MqttAgent:
             self.ambilight.set_grabber(payload.upper() == "ON")
         elif cmd == "ambilight_brightness":
             self.ambilight.set_brightness(payload)
+        elif cmd == "ambilight_mode":
+            self.ambilight.set_mode(payload)
+        elif cmd == "ambilight_sync_brightness":
+            self.ambilight.set_sync_brightness(payload.upper() == "ON")
         elif cmd == "ambilight_restart":
             self.ambilight.restart()
         elif cmd == "bri_sys_min":
@@ -465,6 +481,8 @@ class MqttAgent:
                     c.publish(f"{self.prefix}/ambilight", "ON" if self.state["ambilight_on"] else "OFF", retain=True)
                     c.publish(f"{self.prefix}/ambilight_grabber", "ON" if self.state["ambilight_grabber"] else "OFF", retain=True)
                     c.publish(f"{self.prefix}/ambilight_brightness", str(self.state["ambilight_brightness"]), retain=True)
+                    c.publish(f"{self.prefix}/ambilight_mode", str(self.state["ambilight_mode"]), retain=True)
+                    c.publish(f"{self.prefix}/ambilight_sync_brightness", "ON" if self.state["ambilight_sync_brightness"] else "OFF", retain=True)
                 self._on_ui_refresh()
             else:
                 log.error("MQTT connect failed: %s", reason_code)

@@ -11,7 +11,7 @@ import webbrowser
 from pathlib import Path
 from typing import Callable, Optional
 
-from desklink.ambilight import HyperHDRManager, find_hyperhdr_binary
+from desklink.ambilight import AMBILIGHT_MODES, HyperHDRManager, find_hyperhdr_binary
 from desklink.backends.base import NotificationRequest, PlatformBackend, SensorProbeItem
 from desklink.brightness import BrightnessController, map_brightness
 from desklink.config import get_app_dir, load_config, save_config
@@ -257,20 +257,10 @@ class UiController:
         awake_tile.pack(side="left", expand=True, fill="x", padx=(3, 0))
 
         ambi_tile = None
-        if self.ambilight.enabled:
-            arow_top = tk.Frame(outer, bg=APPLE_BG)
-            arow_top.pack(fill="x", padx=14, pady=(0, 8))
-            ambi_tile = make_apple_btn(
-                arow_top, "Ambilight",
-                lambda: threading.Thread(target=self.ambilight.set_enabled_state, args=(not self.state["ambilight_on"],), daemon=True).start(),
-                padx=8, pady=7, font=(UI_FONT_SEMI, 8),
-            )
-            ambi_tile.pack(side="left", expand=True, fill="x", padx=(0, 4))
-            make_apple_btn(
-                arow_top, "Strefy WebUI",
-                lambda: webbrowser.open(f"http://127.0.0.1:{self.ambilight.port}"),
-                bg=APPLE_CARD, fg=APPLE_CYAN, padx=8, pady=7, font=(UI_FONT_SEMI, 8),
-            ).pack(side="right")
+        ambi_sync_tile = None
+        s_ambi_bri = None
+        l_ambi_bri = None
+        ambi_mode_btns: dict[str, tk.Label] = {}
 
         def _sync_tiles():
             auto_tile._set_colors(*_tile_style(self.state["auto_brightness"], APPLE_GREEN))
@@ -281,12 +271,20 @@ class UiController:
             awake_tile.config(text="☕ Nie usypiaj · WŁ" if self.state["keep_awake"] else "☕ Nie usypiaj")
             if ambi_tile is not None:
                 ambi_tile._set_colors(*_tile_style(self.state["ambilight_on"], APPLE_PURPLE))
-                ambi_tile.config(text="🌈 Ambilight · WŁ" if self.state["ambilight_on"] else "🌈 Ambilight · WYŁ")
-
-        _sync_tiles()
+                ambi_tile.config(text="🌈 LED · WŁ" if self.state["ambilight_on"] else "🌈 LED · WYŁ")
+            if ambi_sync_tile is not None:
+                linked = bool(self.state["ambilight_sync_brightness"])
+                ambi_sync_tile._set_colors(*_tile_style(linked, APPLE_CYAN))
+                ambi_sync_tile.config(text="🔗 Z ekranem" if linked else "🎛 Oddzielnie")
+            cur_mode = self.state.get("ambilight_mode", "Ekran (Ambilight)")
+            for m_name, btn in ambi_mode_btns.items():
+                if m_name == cur_mode and self.state["ambilight_on"]:
+                    btn._set_colors(APPLE_PURPLE, APPLE_PURPLE, APPLE_PRESS, "#FFFFFF")
+                else:
+                    btn._set_colors(APPLE_ELEV, APPLE_HOVER, APPLE_PRESS, APPLE_TEXT)
 
         timers: dict[str, str] = {}
-        last_edit = {"all": 0.0, "ext": 0.0, "laptop": 0.0, "vol": 0.0}
+        last_edit = {"all": 0.0, "ext": 0.0, "laptop": 0.0, "vol": 0.0, "tv_con": 0.0, "tv_bri": 0.0, "ambi_bri": 0.0}
 
         def make_card(title: str):
             c = tk.Frame(outer, bg=APPLE_CARD, highlightthickness=1, highlightbackground=APPLE_BORDER)
@@ -314,13 +312,105 @@ class UiController:
             sld.pack(fill="x")
             return sld, val_var
 
-        # Display Card
+        # TV OLED Card (when tv_mqtt_prefix is configured)
+        tv_pfx = (self.cfg.get("tv_mqtt_prefix") or "").strip()
+        s_tv_con = l_tv_con = None
+        if tv_pfx:
+            tv_title = (self.cfg.get("tv_name") or "TV OLED").upper()
+            tv_card = make_card(f"{tv_title} (HA / MQTT)")
+            s_tv_con, l_tv_con = add_slider(
+                tv_card, "tv_con", "Kontrast OLED (Jasność)", self.state["tv_contrast"], APPLE_CYAN,
+                lambda v: self.mqtt_agent.set_tv_contrast(v),
+            )
+            tv_prow = tk.Frame(tv_card, bg=APPLE_CARD)
+            tv_prow.pack(fill="x", padx=12, pady=(0, 8))
+            for idx_tp, tp in enumerate((25, 50, 75, 100)):
+                make_apple_btn(
+                    tv_prow, f"{tp}%",
+                    lambda val=tp: threading.Thread(target=self.mqtt_agent.set_tv_contrast, args=(val,), daemon=True).start(),
+                    bg=APPLE_ELEV, press_bg=APPLE_CYAN, font=(UI_FONT_SEMI, 8), padx=6, pady=4,
+                ).pack(side="left", expand=True, fill="x", padx=(0 if idx_tp == 0 else 4, 0))
+
+        # Display Card (with 20/50/80/100% quick presets)
         disp_card = make_card("EKRANY")
         s_all, l_all = add_slider(disp_card, "all", "Wszystkie", self.state["bri_all"], APPLE_AMBER, lambda v: self.brightness.set_brightness_target("all", v))
         if self.state["has_ext"]:
             add_slider(disp_card, "ext", self.state["ext_name"], self.state["bri_ext"], "#FFB340", lambda v: self.brightness.set_brightness_target("ext", v))
         if self.state["has_laptop"]:
             add_slider(disp_card, "laptop", "Ekran laptopa", self.state["bri_laptop"], "#FFD60A", lambda v: self.brightness.set_brightness_target("laptop", v))
+
+        prow = tk.Frame(disp_card, bg=APPLE_CARD)
+        prow.pack(fill="x", padx=12, pady=(2, 10))
+        for idx_p, p in enumerate((20, 50, 80, 100)):
+            def _do_preset(val=p):
+                last_edit["all"] = time.monotonic()
+                s_all.set(val)
+                l_all.set(f"{val}%")
+                threading.Thread(target=self.brightness.set_brightness_target, args=("all", val), daemon=True).start()
+
+            make_apple_btn(
+                prow, f"{p}%", _do_preset,
+                bg=APPLE_ELEV, press_bg=APPLE_AMBER, font=(UI_FONT_SEMI, 8), padx=6, pady=4,
+            ).pack(side="left", expand=True, fill="x", padx=(0 if idx_p == 0 else 4, 0))
+
+        # Ambilight (HyperHDR) Card — presets, linked/separate brightness & WebUI shortcut
+        if self.ambilight.enabled:
+            ambi_card = make_card("AMBILIGHT / LED (HYPERHDR)")
+            ahdr = tk.Frame(ambi_card, bg=APPLE_CARD)
+            ahdr.pack(fill="x", padx=12, pady=(2, 6))
+            ambi_tile = make_apple_btn(
+                ahdr, "🌈 LED",
+                lambda: threading.Thread(target=self.ambilight.set_enabled_state, args=(not self.state["ambilight_on"],), daemon=True).start(),
+                padx=8, pady=5, font=(UI_FONT_SEMI, 8),
+            )
+            ambi_tile.pack(side="left", expand=True, fill="x", padx=(0, 4))
+            ambi_sync_tile = make_apple_btn(
+                ahdr, "🔗 Z ekranem",
+                lambda: threading.Thread(target=self.ambilight.set_sync_brightness, args=(not self.state["ambilight_sync_brightness"],), daemon=True).start(),
+                padx=8, pady=5, font=(UI_FONT_SEMI, 8),
+            )
+            ambi_sync_tile.pack(side="left", expand=True, fill="x", padx=(0, 4))
+            make_apple_btn(
+                ahdr, "⚙ WebUI",
+                lambda: webbrowser.open(f"http://127.0.0.1:{self.ambilight.port}"),
+                bg=APPLE_ELEV, fg=APPLE_CYAN, padx=8, pady=5, font=(UI_FONT_SEMI, 8),
+            ).pack(side="right")
+
+            def _on_ambi_bri_commit(val):
+                # Manual LED brightness drag automatically switches to separate brightness control
+                if self.state.get("ambilight_sync_brightness", True):
+                    self.ambilight.set_sync_brightness(False)
+                self.ambilight.set_brightness(val)
+
+            s_ambi_bri, l_ambi_bri = add_slider(
+                ambi_card, "ambi_bri", "Jasność LED", self.state["ambilight_brightness"], APPLE_PURPLE, _on_ambi_bri_commit
+            )
+
+            short_labels = {
+                "Ekran (Ambilight)": "🖥 Ekran",
+                "Tęcza": "🌈 Tęcza",
+                "Świeczka": "🕯 Świeczka",
+                "Ciepły biały": "☀ Ciepły",
+                "Neutralny biały": "💡 Biały",
+                "Błękit": "🔵 Błękit",
+                "Fiolet": "🟣 Fiolet",
+                "Czerwony": "🔴 Czerw.",
+                "Zielony": "🟢 Zielony",
+            }
+            pgrid = tk.Frame(ambi_card, bg=APPLE_CARD)
+            pgrid.pack(fill="x", padx=12, pady=(0, 10))
+            for idx_m, m_name in enumerate(AMBILIGHT_MODES):
+                r, c = divmod(idx_m, 3)
+                b = make_apple_btn(
+                    pgrid, short_labels.get(m_name, m_name),
+                    lambda mn=m_name: threading.Thread(target=self.ambilight.set_mode, args=(mn,), daemon=True).start(),
+                    bg=APPLE_ELEV, press_bg=APPLE_PURPLE, font=(UI_FONT_SEMI, 8), padx=4, pady=4,
+                )
+                b.grid(row=r, column=c, sticky="ew", padx=(0 if c == 0 else 4, 0), pady=(0 if r == 0 else 4, 0))
+                pgrid.columnconfigure(c, weight=1)
+                ambi_mode_btns[m_name] = b
+
+        _sync_tiles()
 
         # Audio Card
         aud_card = make_card("DŹWIĘK I MEDIA")
@@ -383,6 +473,12 @@ class UiController:
                 if (now - last_edit["all"]) > 1.5:
                     s_all.set(self.state["bri_all"])
                     l_all.set(f"{self.state['bri_all']}%")
+                if s_tv_con is not None and (now - last_edit["tv_con"]) > 1.5:
+                    s_tv_con.set(self.state["tv_contrast"])
+                    l_tv_con.set(f"{self.state['tv_contrast']}%")
+                if s_ambi_bri is not None and (now - last_edit["ambi_bri"]) > 1.5:
+                    s_ambi_bri.set(self.state["ambilight_brightness"])
+                    l_ambi_bri.set(f"{self.state['ambilight_brightness']}%")
                 root.after(700, _refresh)
             except Exception:
                 pass
@@ -651,14 +747,22 @@ class UiController:
         v_ambi_port = tk.StringVar(master=win, value=str(cfg.get("ambilight_port", 8090)))
         v_ambi_off = tk.BooleanVar(master=win, value=bool(cfg.get("ambilight_auto_off_on_display_off", True)))
         v_ambi_res = tk.BooleanVar(master=win, value=bool(cfg.get("ambilight_auto_resume", True)))
+        v_ambi_sync = tk.BooleanVar(master=win, value=bool(cfg.get("ambilight_sync_brightness", True)))
 
         bin_path = find_hyperhdr_binary()
         bin_txt = f"Znaleziono binarkę HyperHDR: {bin_path}" if bin_path else "Brak binarki vendor/hyperhdr (pobierz przez fetch_vendors.py lub paczkę Release)"
         tk.Label(tab_ambi, text=bin_txt, fg=APPLE_GREEN if bin_path else APPLE_AMBER, bg=APPLE_BG, font=(UI_FONT, 8), wraplength=500, justify="left").pack(anchor="w", padx=10, pady=(10, 8))
 
         ttk.Checkbutton(tab_ambi, text="Włącz wbudowany Ambilight (HyperHDR) — gdy wyłączone: 0% CPU / 0 MB RAM", variable=v_ambi_en, style="DL.TCheckbutton").pack(anchor="w", padx=10, pady=3)
+        ttk.Checkbutton(tab_ambi, text="Łącz jasność podświetlenia LED z jasnością ekranu (Synchro)", variable=v_ambi_sync, style="DL.TCheckbutton").pack(anchor="w", padx=10, pady=3)
         ttk.Checkbutton(tab_ambi, text="Automatycznie gaś LED-y przy wygaszeniu ekranu / uśpieniu", variable=v_ambi_off, style="DL.TCheckbutton").pack(anchor="w", padx=10, pady=3)
         ttk.Checkbutton(tab_ambi, text="Automatycznie wznawiaj LED-y po wybudzeniu ekranu", variable=v_ambi_res, style="DL.TCheckbutton").pack(anchor="w", padx=10, pady=3)
+
+        tk.Label(
+            tab_ambi,
+            text="Wskazówka: w WebUI HyperHDR (:8090) możesz wybrać kontroler WLED po Wi-Fi (IP) albo bezpośrednio po kablu USB (sterownik Adalight -> port COMx / /dev/ttyUSB0).",
+            fg=APPLE_SUB, bg=APPLE_BG, font=(UI_FONT, 8), wraplength=520, justify="left",
+        ).pack(anchor="w", padx=10, pady=(6, 4))
 
         p_row = tk.Frame(tab_ambi, bg=APPLE_BG)
         p_row.pack(fill="x", padx=10, pady=8)
@@ -701,6 +805,7 @@ class UiController:
                     "notification_sounds": bool(v_notif_snd.get()),
                     "ambilight_enabled": bool(v_ambi_en.get()),
                     "ambilight_port": ambi_port,
+                    "ambilight_sync_brightness": bool(v_ambi_sync.get()),
                     "ambilight_auto_off_on_display_off": bool(v_ambi_off.get()),
                     "ambilight_auto_resume": bool(v_ambi_res.get()),
                     "sync_laptop_keys": bool(v_fn_sync.get()),

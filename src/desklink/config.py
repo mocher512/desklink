@@ -62,6 +62,8 @@ def default_config() -> dict[str, Any]:
         "ambilight_port": 8090,
         "ambilight_auto_off_on_display_off": True,
         "ambilight_auto_resume": True,
+        "ambilight_sync_brightness": True,
+        "ambilight_mode": "Ekran (Ambilight)",
         "bri_ext_offset": 0,
         "bri_ext_multiplier": 1.0,
         "bri_ext_min": 0,

@@ -53,6 +53,8 @@ class AppState:
             "ambilight_on": False,
             "ambilight_grabber": False,
             "ambilight_brightness": 100,
+            "ambilight_sync_brightness": True,
+            "ambilight_mode": "Ekran (Ambilight)",
             "ambilight_paused_by_display": False,
         }
 

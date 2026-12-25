@@ -97,6 +97,7 @@ def main(argv: list[str] | None = None) -> int:
 
     brightness = BrightnessController(cfg, state, backend, _pub_state, _refresh_ui, config_path=args.config)
     ambilight = HyperHDRManager(cfg, state, _pub_state, _refresh_ui)
+    brightness.on_brightness_changed = ambilight.on_screen_brightness_change
     notifier = NotificationManager(
         cfg,
         state,

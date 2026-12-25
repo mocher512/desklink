@@ -154,6 +154,38 @@ class TestAmbilightLazy(unittest.TestCase):
         self.assertFalse(mgr.start())
         self.assertFalse(state["ambilight_running"])
 
+    def test_ambilight_presets_and_linked_brightness(self):
+        cfg = default_config()
+        cfg["ambilight_enabled"] = True
+        cfg["ambilight_sync_brightness"] = True
+        state = AppState()
+        published = []
+        mgr = HyperHDRManager(cfg, state, lambda k, v, r: published.append((k, v)), lambda: None)
+        mgr._client = MagicMock()
+        mgr._client.set_component.return_value = True
+        mgr._client.set_color.return_value = True
+        mgr._client.set_brightness.return_value = True
+        mgr._client.clear.return_value = True
+
+        # Solid color preset
+        self.assertTrue(mgr.set_mode("Ciepły biały"))
+        mgr._client.set_color.assert_called_with(255, 175, 95, priority=50)
+        self.assertEqual(state["ambilight_mode"], "Ciepły biały")
+
+        # Screen capture mode
+        self.assertTrue(mgr.set_mode("Ekran (Ambilight)"))
+        mgr._client.clear.assert_called_with(priority=50)
+
+        # Linked brightness follows monitor brightness
+        mgr.on_screen_brightness_change(42)
+        mgr._client.set_brightness.assert_called_with(42)
+
+        # Separate brightness ignores monitor brightness
+        mgr._client.set_brightness.reset_mock()
+        mgr.set_sync_brightness(False)
+        mgr.on_screen_brightness_change(80)
+        mgr._client.set_brightness.assert_not_called()
+
 
 @unittest.skipIf(sys.platform == "win32", "Linux sysfs paths (intel-rapl:0) are POSIX-only")
 class TestLinuxSysfsTelemetry(unittest.TestCase):
