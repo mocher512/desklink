@@ -1,0 +1,167 @@
+"""Configuration management, paths, and WinLink v2 -> DeskLink migration."""
+from __future__ import annotations
+
+import json
+import logging
+import re
+import socket
+import sys
+from pathlib import Path
+from typing import Any
+
+from desklink import __version__
+from desklink.sensors import SENSOR_CATALOG, default_enabled_sensors
+
+log = logging.getLogger("desklink.config")
+
+
+def get_app_dir() -> Path:
+    """Writable directory next to the executable (frozen) or current working dir / project root."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path.cwd()
+
+
+def get_bundle_dir() -> Path:
+    """Directory containing bundled read-only assets/vendor binaries."""
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            return Path(meipass)
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent.parent.parent
+
+
+def get_vendor_dir() -> Path:
+    """Locate vendor/ directory (next to exe first, then inside bundle)."""
+    app_vendor = get_app_dir() / "vendor"
+    if app_vendor.exists():
+        return app_vendor
+    bundle_vendor = get_bundle_dir() / "vendor"
+    if bundle_vendor.exists():
+        return bundle_vendor
+    return app_vendor
+
+
+def default_config() -> dict[str, Any]:
+    return {
+        "host": "192.168.1.70",
+        "port": 1883,
+        "user": "",
+        "password": "",
+        "device_name": socket.gethostname(),
+        "mqtt_namespace": "auto",  # "auto" -> "winlink" on Windows, "desklink" on Linux
+        "poll_interval": 1,
+        "audio_keepalive": True,
+        "auto_brightness": False,
+        "remote_input": True,
+        "remote_port": 8765,
+        "notifications_enabled": True,
+        "notification_sounds": True,
+        "ambilight_enabled": False,
+        "ambilight_port": 8090,
+        "ambilight_auto_off_on_display_off": True,
+        "ambilight_auto_resume": True,
+        "bri_ext_offset": 0,
+        "bri_ext_multiplier": 1.0,
+        "bri_ext_min": 0,
+        "bri_ext_max": 100,
+        "bri_laptop_min": 0,
+        "bri_laptop_max": 100,
+        "bri_sys_min": 0,
+        "bri_sys_max": 100,
+        "sync_laptop_keys": True,
+        "tv_mqtt_prefix": "",
+        "tv_name": "TV OLED",
+        "enabled_sensors": default_enabled_sensors(),
+    }
+
+
+def _migrate_legacy_sensor_flags(raw: dict[str, Any]) -> dict[str, bool]:
+    """Migrate WinLink v2 boolean flags (lhm_enabled, send_temps, etc.) into per-sensor enabled_sensors."""
+    sensors = default_enabled_sensors()
+    if isinstance(raw.get("enabled_sensors"), dict):
+        for spec in SENSOR_CATALOG:
+            if spec.id in raw["enabled_sensors"]:
+                sensors[spec.id] = bool(raw["enabled_sensors"][spec.id])
+        return sensors
+
+    # Legacy WinLink v2 config without enabled_sensors map
+    lhm_on = bool(raw.get("lhm_enabled", False))
+    send_temps = bool(raw.get("send_temps", True))
+    send_power = bool(raw.get("send_power", True))
+    send_net = bool(raw.get("send_network", True))
+    send_disk = bool(raw.get("send_disk", True))
+    send_win = bool(raw.get("send_window", True))
+
+    sensors["active_window"] = send_win
+    for sid in ("disk_c", "disk_all", "disk_speed"):
+        sensors[sid] = send_disk
+    for sid in ("net_down", "net_up", "wifi_speed"):
+        sensors[sid] = send_net
+    for sid in ("cpu_temp", "gpu_temp", "gpu_vram", "gpu_freq", "disk_temp", "mb_temp", "fan_rpm"):
+        sensors[sid] = lhm_on and send_temps
+    for sid in ("cpu_power", "gpu_power"):
+        sensors[sid] = lhm_on and send_power
+    sensors["power_w"] = lhm_on and send_power
+    return sensors
+
+
+def load_config(config_path: Path | None = None) -> dict[str, Any]:
+    path = config_path or (get_app_dir() / "config.json")
+    cfg = default_config()
+    try:
+        if path.exists():
+            raw = json.loads(path.read_text(encoding="utf-8-sig"))
+            if isinstance(raw, dict):
+                cfg.update(raw)
+                cfg["enabled_sensors"] = _migrate_legacy_sensor_flags(raw)
+    except Exception as ex:
+        log.error("Config load error (%s): %s", path, ex)
+    if not str(cfg.get("device_name") or "").strip():
+        cfg["device_name"] = socket.gethostname()
+    return cfg
+
+
+def save_config(cfg: dict[str, Any], config_path: Path | None = None) -> Path:
+    path = config_path or (get_app_dir() / "config.json")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+    return path
+
+
+def resolve_identity(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Compute Home Assistant MQTT device identity with 100% WinLink backward compatibility on Windows."""
+    hostname = str(cfg.get("device_name") or socket.gethostname()).strip() or socket.gethostname()
+    slug = re.sub(r"[^a-z0-9]+", "_", hostname.lower()).strip("_") or "pc"
+    ns_cfg = str(cfg.get("mqtt_namespace") or "auto").strip().lower()
+    if ns_cfg in ("", "auto"):
+        namespace = "winlink" if sys.platform == "win32" else "desklink"
+    else:
+        namespace = re.sub(r"[^a-z0-9_]+", "", ns_cfg) or "desklink"
+
+    dev_id = f"{namespace}_{slug}"
+    brand = "WinLink" if namespace == "winlink" else "DeskLink"
+    dev_name = f"{hostname} {brand}"
+    prefix = f"{namespace}/{slug}"
+    avail_topic = f"{prefix}/status"
+    os_label = "Windows" if sys.platform == "win32" else "Linux"
+
+    device_info = {
+        "identifiers": [dev_id],
+        "name": dev_name,
+        "manufacturer": "DeskLink" if namespace != "winlink" else "WinLink",
+        "model": f"{os_label} MQTT + Tray Agent ({hostname})",
+        "sw_version": __version__,
+    }
+    return {
+        "hostname": hostname,
+        "slug": slug,
+        "namespace": namespace,
+        "dev_id": dev_id,
+        "dev_name": dev_name,
+        "prefix": prefix,
+        "disc_prefix": "homeassistant",
+        "avail_topic": avail_topic,
+        "device_info": device_info,
+    }

@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""Fetch pinned LibreHardwareMonitorLib.dll (Windows) and HyperHDR (MIT) into vendor/."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import stat
+import tarfile
+import tempfile
+import urllib.request
+import zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+VENDOR = ROOT / "vendor"
+
+LHM_API = "https://api.github.com/repos/LibreHardwareMonitor/LibreHardwareMonitor/releases/latest"
+HYPERHDR_API = "https://api.github.com/repos/awawa-dev/HyperHDR/releases/latest"
+
+
+def _github_get_json(url: str) -> dict:
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": "DeskLink-Builder"}
+    token = os.environ.get("GITHUB_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _download(url: str, dest: Path) -> None:
+    print(f"Downloading {url} -> {dest}")
+    req = urllib.request.Request(url, headers={"User-Agent": "DeskLink-Builder"})
+    with urllib.request.urlopen(req, timeout=120) as resp, open(dest, "wb") as f:
+        shutil.copyfileobj(resp, f)
+
+
+def fetch_lhm() -> None:
+    rel = _github_get_json(LHM_API)
+    asset = next(
+        (a for a in rel.get("assets", []) if a["name"].lower().endswith(".zip") and "net472" in a["name"].lower()),
+        None,
+    ) or next((a for a in rel.get("assets", []) if a["name"].lower().endswith(".zip")), None)
+    if not asset:
+        raise RuntimeError("Could not find LibreHardwareMonitor zip asset in latest release")
+
+    out_dir = VENDOR / "lhm"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory() as td:
+        zpath = Path(td) / asset["name"]
+        _download(asset["browser_download_url"], zpath)
+        with zipfile.ZipFile(zpath) as zf:
+            for member in zf.namelist():
+                base = Path(member).name
+                if base in ("LibreHardwareMonitorLib.dll", "HidSharp.dll"):
+                    with zf.open(member) as src, open(out_dir / base, "wb") as dst:
+                        shutil.copyfileobj(src, dst)
+                    print(f"  Extracted {base} -> {out_dir / base}")
+
+
+def fetch_hyperhdr(platform_name: str) -> None:
+    rel = _github_get_json(HYPERHDR_API)
+    assets = rel.get("assets", [])
+    out_dir = VENDOR / "hyperhdr"
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    if platform_name == "windows":
+        asset = next(
+            (a for a in assets if a["name"].lower().endswith(".zip") and ("windows" in a["name"].lower() or "win64" in a["name"].lower()) and "x86_64" in a["name"].lower()),
+            None,
+        ) or next(
+            (a for a in assets if a["name"].lower().endswith(".zip") and ("windows" in a["name"].lower() or "win" in a["name"].lower())),
+            None,
+        )
+        if not asset:
+            print("WARNING: HyperHDR Windows zip asset not found — skipping HyperHDR bundle")
+            return
+        with tempfile.TemporaryDirectory() as td:
+            zpath = Path(td) / asset["name"]
+            _download(asset["browser_download_url"], zpath)
+            extract_dir = Path(td) / "ext"
+            with zipfile.ZipFile(zpath) as zf:
+                zf.extractall(extract_dir)
+            exe = next(extract_dir.rglob("hyperhdr.exe"), None)
+            if exe is None:
+                print("WARNING: hyperhdr.exe not found inside archive")
+                return
+            shutil.copytree(exe.parent, out_dir, dirs_exist_ok=True)
+            print(f"  Bundled HyperHDR Windows -> {out_dir}")
+    else:
+        asset = next(
+            (a for a in assets if a["name"].lower().endswith(".tar.gz") and "x86_64" in a["name"].lower() and "linux" in a["name"].lower()),
+            None,
+        )
+        if not asset:
+            print("WARNING: HyperHDR Linux tar.gz asset not found — skipping HyperHDR bundle")
+            return
+        with tempfile.TemporaryDirectory() as td:
+            tpath = Path(td) / asset["name"]
+            _download(asset["browser_download_url"], tpath)
+            extract_dir = Path(td) / "ext"
+            with tarfile.open(tpath) as tf:
+                tf.extractall(extract_dir)
+            exe = next((p for p in extract_dir.rglob("hyperhdr") if p.is_file()), None)
+            if exe is None:
+                print("WARNING: hyperhdr binary not found inside archive")
+                return
+            shutil.copytree(exe.parent, out_dir, dirs_exist_ok=True)
+            target_bin = out_dir / "hyperhdr"
+            if target_bin.exists():
+                target_bin.chmod(target_bin.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+            print(f"  Bundled HyperHDR Linux -> {out_dir}")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--platform", choices=("windows", "linux"), required=True)
+    parser.add_argument("--skip-hyperhdr", action="store_true")
+    args = parser.parse_args()
+
+    if args.platform == "windows":
+        fetch_lhm()
+    if not args.skip_hyperhdr:
+        fetch_hyperhdr(args.platform)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

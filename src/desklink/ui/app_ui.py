@@ -1,0 +1,799 @@
+"""Single-thread Tkinter UI: Control Center Popup, Settings + Sensor Picker, DDC/CI, Notification Banner."""
+from __future__ import annotations
+
+import logging
+import queue
+import threading
+import time
+import tkinter as tk
+from tkinter import ttk
+import webbrowser
+from pathlib import Path
+from typing import Callable, Optional
+
+from desklink.ambilight import HyperHDRManager, find_hyperhdr_binary
+from desklink.backends.base import NotificationRequest, PlatformBackend, SensorProbeItem
+from desklink.brightness import BrightnessController, map_brightness
+from desklink.config import get_app_dir, load_config, save_config
+from desklink.mqtt_agent import MqttAgent
+from desklink.sensors import SENSOR_CATALOG, needs_hardware_backend
+from desklink.state import AppState
+from desklink.ui.theme import (
+    APPLE_AMBER,
+    APPLE_BG,
+    APPLE_BLUE,
+    APPLE_BORDER,
+    APPLE_CARD,
+    APPLE_CYAN,
+    APPLE_ELEV,
+    APPLE_GREEN,
+    APPLE_HOVER,
+    APPLE_PRESS,
+    APPLE_PURPLE,
+    APPLE_RED,
+    APPLE_SUB,
+    APPLE_TEXT,
+    ApplePillSlider,
+    MONO_FONT,
+    UI_FONT,
+    UI_FONT_SEMI,
+    make_apple_btn,
+)
+
+log = logging.getLogger("desklink.ui")
+
+
+class UiController:
+    """Dedicated single-thread Tkinter loop for all windows and floating notification banners."""
+
+    def __init__(
+        self,
+        cfg: dict,
+        state: AppState,
+        backend: PlatformBackend,
+        brightness: BrightnessController,
+        mqtt_agent: MqttAgent,
+        ambilight: HyperHDRManager,
+        on_restart: Callable[[], None],
+        config_path: Optional[Path] = None,
+    ) -> None:
+        self.cfg = cfg
+        self.state = state
+        self.backend = backend
+        self.brightness = brightness
+        self.mqtt_agent = mqtt_agent
+        self.ambilight = ambilight
+        self._on_restart = on_restart
+        self._config_path = config_path
+
+        self._queue: queue.Queue = queue.Queue()
+        self._stop_event = threading.Event()
+        self._tk_root: Optional[tk.Tk] = None
+        self._popup_root: Optional[tk.Toplevel] = None
+        self._settings_root: Optional[tk.Toplevel] = None
+        self._advanced_root: Optional[tk.Toplevel] = None
+        self._trigger_path = get_app_dir() / ".open_popup"
+
+    def start(self) -> None:
+        threading.Thread(target=self._loop, daemon=True, name="DeskLinkUI").start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        self._queue.put(("quit", None))
+
+    def open_popup(self) -> None:
+        self._queue.put(("popup", None))
+
+    def open_settings(self) -> None:
+        self._queue.put(("settings", None))
+
+    def open_advanced(self) -> None:
+        self._queue.put(("advanced", None))
+
+    def show_banner(self, req: NotificationRequest) -> None:
+        self._queue.put(("banner", req))
+
+    def _loop(self) -> None:
+        try:
+            self._tk_root = tk.Tk()
+            self._tk_root.withdraw()
+        except Exception as ex:
+            log.warning("Tkinter UI unavailable (headless?): %s", ex)
+            return
+
+        def _drain():
+            try:
+                if self._trigger_path.exists():
+                    try:
+                        self._trigger_path.unlink()
+                    except Exception:
+                        pass
+                    self._show_popup()
+                while True:
+                    action, payload = self._queue.get_nowait()
+                    if action == "popup":
+                        self._show_popup()
+                    elif action == "settings":
+                        self._show_settings()
+                    elif action == "advanced":
+                        self._show_advanced()
+                    elif action == "banner" and isinstance(payload, NotificationRequest):
+                        self._show_banner(payload)
+                    elif action == "quit":
+                        self._tk_root.destroy()
+                        return
+            except queue.Empty:
+                pass
+            except Exception as ex:
+                log.error("UI action error: %s", ex)
+            if not self._stop_event.is_set():
+                self._tk_root.after(80, _drain)
+            else:
+                try:
+                    self._tk_root.destroy()
+                except Exception:
+                    pass
+
+        self._tk_root.after(60, _drain)
+        self._tk_root.mainloop()
+
+    # ------------------------------------------------------------------
+    # Floating On-Screen Notification Banner (from HA notify with popup=true)
+    # ------------------------------------------------------------------
+    def _show_banner(self, req: NotificationRequest) -> None:
+        if self._tk_root is None:
+            return
+        win = tk.Toplevel(self._tk_root)
+        win.overrideredirect(True)
+        win.configure(bg=APPLE_BG)
+        win.attributes("-topmost", True)
+        accent = APPLE_RED if req.urgency == "critical" else APPLE_BLUE
+
+        box = tk.Frame(win, bg=APPLE_CARD, highlightthickness=2, highlightbackground=accent)
+        box.pack(fill="both", expand=True)
+
+        hdr = tk.Frame(box, bg=APPLE_CARD)
+        hdr.pack(fill="x", padx=14, pady=(10, 2))
+        tk.Label(hdr, text=f"🔔  {req.title}", fg=accent, bg=APPLE_CARD, font=(UI_FONT_SEMI, 10)).pack(side="left")
+        tk.Label(hdr, text="✕", fg=APPLE_SUB, bg=APPLE_CARD, font=(UI_FONT_SEMI, 10), cursor="hand2").pack(side="right")
+
+        tk.Label(
+            box,
+            text=req.message,
+            fg=APPLE_TEXT,
+            bg=APPLE_CARD,
+            font=(UI_FONT, 10),
+            wraplength=340,
+            justify="left",
+        ).pack(anchor="w", padx=14, pady=(2, 12))
+
+        def _close(_e=None):
+            try:
+                win.destroy()
+            except Exception:
+                pass
+
+        win.bind("<Button-1>", _close)
+        win.update_idletasks()
+        w = max(320, win.winfo_reqwidth())
+        h = win.winfo_reqheight()
+        sw = win.winfo_screenwidth()
+        win.geometry(f"{w}x{h}+{sw - w - 20}+24")
+        win.after(int(max(2, req.duration) * 1000), _close)
+
+    # ------------------------------------------------------------------
+    # Control Center Popup
+    # ------------------------------------------------------------------
+    def _show_popup(self) -> None:
+        if self._tk_root is None:
+            return
+        if self._popup_root is not None:
+            try:
+                self._popup_root.lift()
+                self._popup_root.focus_force()
+                return
+            except Exception:
+                self._popup_root = None
+
+        root = tk.Toplevel(self._tk_root)
+        self._popup_root = root
+        hostname = self.mqtt_agent.identity["hostname"]
+        root.title(f"DeskLink — {hostname}")
+        root.overrideredirect(True)
+        root.configure(bg=APPLE_BG)
+        root.attributes("-topmost", True)
+        root.resizable(False, False)
+
+        outer = tk.Frame(root, bg=APPLE_BG, highlightthickness=1, highlightbackground=APPLE_BORDER)
+        outer.pack(fill="both", expand=True)
+
+        # Header
+        hdr = tk.Frame(outer, bg=APPLE_BG)
+        hdr.pack(fill="x", padx=14, pady=(12, 8))
+        title_col = tk.Frame(hdr, bg=APPLE_BG)
+        title_col.pack(side="left")
+        tk.Label(title_col, text=hostname, fg=APPLE_TEXT, bg=APPLE_BG, font=(UI_FONT_SEMI, 11)).pack(anchor="w")
+        status_var = tk.StringVar(master=root, value="● Home Assistant" if self.state["mqtt_connected"] else "● Offline")
+        status_lbl = tk.Label(
+            title_col,
+            textvariable=status_var,
+            fg=APPLE_GREEN if self.state["mqtt_connected"] else APPLE_RED,
+            bg=APPLE_BG,
+            font=(UI_FONT_SEMI, 8),
+        )
+        status_lbl.pack(anchor="w")
+        make_apple_btn(hdr, "⚙", self.open_settings, bg=APPLE_CARD, font=(UI_FONT, 11), padx=9, pady=4).pack(side="right")
+        if self.state["has_ext"]:
+            make_apple_btn(
+                hdr, "DDC/CI", self.open_advanced, bg=APPLE_CARD, fg=APPLE_CYAN, font=(UI_FONT_SEMI, 8), padx=8, pady=6
+            ).pack(side="right", padx=(0, 6))
+
+        # Quick Toggle Tiles
+        trow = tk.Frame(outer, bg=APPLE_BG)
+        trow.pack(fill="x", padx=14, pady=(0, 8))
+
+        def _tile_style(active: bool, accent: str):
+            return (accent, accent, APPLE_PRESS, "#FFFFFF") if active else (APPLE_CARD, APPLE_ELEV, APPLE_PRESS, APPLE_SUB)
+
+        auto_tile = make_apple_btn(
+            trow, "Auto",
+            lambda: threading.Thread(target=self.brightness.set_auto_brightness, args=(not self.state["auto_brightness"],), daemon=True).start(),
+            padx=6, pady=7, font=(UI_FONT_SEMI, 8),
+        )
+        auto_tile.pack(side="left", expand=True, fill="x", padx=(0, 3))
+
+        sync_tile = make_apple_btn(
+            trow, "Ambient",
+            lambda: threading.Thread(target=self.brightness.set_lg32_sync, args=(not self.state["lg32_sync"],), daemon=True).start(),
+            padx=6, pady=7, font=(UI_FONT_SEMI, 8),
+        )
+        sync_tile.pack(side="left", expand=True, fill="x", padx=(3, 3))
+
+        awake_tile = make_apple_btn(
+            trow, "Nie usypiaj",
+            lambda: threading.Thread(target=self.mqtt_agent.set_keep_awake, args=(not self.state["keep_awake"],), daemon=True).start(),
+            padx=6, pady=7, font=(UI_FONT_SEMI, 8),
+        )
+        awake_tile.pack(side="left", expand=True, fill="x", padx=(3, 0))
+
+        ambi_tile = None
+        if self.ambilight.enabled:
+            arow_top = tk.Frame(outer, bg=APPLE_BG)
+            arow_top.pack(fill="x", padx=14, pady=(0, 8))
+            ambi_tile = make_apple_btn(
+                arow_top, "Ambilight",
+                lambda: threading.Thread(target=self.ambilight.set_enabled_state, args=(not self.state["ambilight_on"],), daemon=True).start(),
+                padx=8, pady=7, font=(UI_FONT_SEMI, 8),
+            )
+            ambi_tile.pack(side="left", expand=True, fill="x", padx=(0, 4))
+            make_apple_btn(
+                arow_top, "Strefy WebUI",
+                lambda: webbrowser.open(f"http://127.0.0.1:{self.ambilight.port}"),
+                bg=APPLE_CARD, fg=APPLE_CYAN, padx=8, pady=7, font=(UI_FONT_SEMI, 8),
+            ).pack(side="right")
+
+        def _sync_tiles():
+            auto_tile._set_colors(*_tile_style(self.state["auto_brightness"], APPLE_GREEN))
+            auto_tile.config(text="☀ Auto · WŁ" if self.state["auto_brightness"] else "☀ Auto · WYŁ")
+            sync_tile._set_colors(*_tile_style(self.state["lg32_sync"], APPLE_AMBER))
+            sync_tile.config(text="💡 Ambient · WŁ" if self.state["lg32_sync"] else "💡 Ambient")
+            awake_tile._set_colors(*_tile_style(self.state["keep_awake"], APPLE_BLUE))
+            awake_tile.config(text="☕ Nie usypiaj · WŁ" if self.state["keep_awake"] else "☕ Nie usypiaj")
+            if ambi_tile is not None:
+                ambi_tile._set_colors(*_tile_style(self.state["ambilight_on"], APPLE_PURPLE))
+                ambi_tile.config(text="🌈 Ambilight · WŁ" if self.state["ambilight_on"] else "🌈 Ambilight · WYŁ")
+
+        _sync_tiles()
+
+        timers: dict[str, str] = {}
+        last_edit = {"all": 0.0, "ext": 0.0, "laptop": 0.0, "vol": 0.0}
+
+        def make_card(title: str):
+            c = tk.Frame(outer, bg=APPLE_CARD, highlightthickness=1, highlightbackground=APPLE_BORDER)
+            c.pack(fill="x", padx=14, pady=(0, 8))
+            tk.Label(c, text=title, fg=APPLE_SUB, bg=APPLE_CARD, font=(UI_FONT_SEMI, 8)).pack(anchor="w", padx=12, pady=(8, 2))
+            return c
+
+        def add_slider(card, key, label, init_val, accent, on_commit):
+            row = tk.Frame(card, bg=APPLE_CARD)
+            row.pack(fill="x", padx=12, pady=(4, 6))
+            top = tk.Frame(row, bg=APPLE_CARD)
+            top.pack(fill="x", pady=(0, 3))
+            tk.Label(top, text=label, fg=APPLE_TEXT, bg=APPLE_CARD, font=(UI_FONT, 9)).pack(side="left")
+            val_var = tk.StringVar(master=root, value=f"{init_val}%")
+            tk.Label(top, textvariable=val_var, fg=APPLE_SUB, bg=APPLE_CARD, font=(UI_FONT_SEMI, 9)).pack(side="right")
+
+            def _chg(iv):
+                val_var.set(f"{iv}%")
+                last_edit[key] = time.monotonic()
+                if key in timers:
+                    root.after_cancel(timers[key])
+                timers[key] = root.after(80, lambda v=iv: threading.Thread(target=on_commit, args=(v,), daemon=True).start())
+
+            sld = ApplePillSlider(row, value=init_val, accent=accent, bg=APPLE_CARD, height=22, on_change=_chg)
+            sld.pack(fill="x")
+            return sld, val_var
+
+        # Display Card
+        disp_card = make_card("EKRANY")
+        s_all, l_all = add_slider(disp_card, "all", "Wszystkie", self.state["bri_all"], APPLE_AMBER, lambda v: self.brightness.set_brightness_target("all", v))
+        if self.state["has_ext"]:
+            add_slider(disp_card, "ext", self.state["ext_name"], self.state["bri_ext"], "#FFB340", lambda v: self.brightness.set_brightness_target("ext", v))
+        if self.state["has_laptop"]:
+            add_slider(disp_card, "laptop", "Ekran laptopa", self.state["bri_laptop"], "#FFD60A", lambda v: self.brightness.set_brightness_target("laptop", v))
+
+        # Audio Card
+        aud_card = make_card("DŹWIĘK I MEDIA")
+        s_vol, l_vol = add_slider(
+            aud_card, "vol", "Głośność", self.state["volume"], APPLE_BLUE,
+            lambda v: self.mqtt_agent._handle_command("volume", str(v)),
+        )
+        medrow = tk.Frame(aud_card, bg=APPLE_CARD)
+        medrow.pack(fill="x", padx=12, pady=(2, 10))
+        for idx_m, (txt, cmd) in enumerate([("⏮", "prev"), ("⏯  Play / Pauza", "play_pause"), ("⏭", "next"), ("🔇", "mute_toggle")]):
+            def _do_med(c=cmd):
+                if c == "mute_toggle":
+                    self.mqtt_agent._handle_command("mute", "OFF" if self.state["muted"] else "ON")
+                else:
+                    self.backend.send_media_key(c)
+
+            make_apple_btn(medrow, txt, lambda f=_do_med: threading.Thread(target=f, daemon=True).start(), padx=8, pady=5).pack(
+                side="left", expand=(idx_m == 1), fill="x", padx=(0 if idx_m == 0 else 4, 0)
+            )
+
+        # Telemetry + Power Footer
+        foot = make_card("SYSTEM I ZASILANIE")
+        cpu_var = tk.StringVar(master=root, value=f"CPU {self.state['cpu']:.0f}%")
+        ram_var = tk.StringVar(master=root, value=f"RAM {self.state['ram']:.0f}%")
+        gpu_var = tk.StringVar(master=root, value=f"GPU {self.state['gpu']:.0f}%")
+        mrow = tk.Frame(foot, bg=APPLE_CARD)
+        mrow.pack(fill="x", padx=10, pady=(2, 6))
+        tk.Label(mrow, textvariable=cpu_var, fg=APPLE_BLUE, bg=APPLE_CARD, font=(UI_FONT_SEMI, 8)).pack(side="left", expand=True)
+        tk.Label(mrow, textvariable=ram_var, fg=APPLE_CYAN, bg=APPLE_CARD, font=(UI_FONT_SEMI, 8)).pack(side="left", expand=True)
+        tk.Label(mrow, textvariable=gpu_var, fg=APPLE_GREEN, bg=APPLE_CARD, font=(UI_FONT_SEMI, 8)).pack(side="left", expand=True)
+
+        arow = tk.Frame(foot, bg=APPLE_CARD)
+        arow.pack(fill="x", padx=10, pady=(0, 10))
+        for idx_a, (txt, cmd, col) in enumerate([
+            ("Wygaś", "screen_off", APPLE_HOVER),
+            ("Blokuj", "lock", APPLE_HOVER),
+            ("Uśpij", "sleep", APPLE_AMBER),
+            ("Hibernuj", "hibernate", APPLE_RED),
+        ]):
+            make_apple_btn(
+                arow, txt,
+                lambda c=cmd: threading.Thread(target=self.mqtt_agent._handle_command, args=(c, "PRESS"), daemon=True).start(),
+                press_bg=col, font=(UI_FONT_SEMI, 8), padx=6, pady=5,
+            ).pack(side="left", expand=True, fill="x", padx=(0 if idx_a == 0 else 4, 0))
+
+        def _refresh():
+            if self._popup_root is None:
+                return
+            try:
+                cpu_var.set(f"CPU {self.state['cpu']:.0f}%")
+                ram_var.set(f"RAM {self.state['ram']:.0f}%")
+                gpu_var.set(f"GPU {self.state['gpu']:.0f}%")
+                status_var.set("● Home Assistant" if self.state["mqtt_connected"] else "● Offline")
+                status_lbl.config(fg=APPLE_GREEN if self.state["mqtt_connected"] else APPLE_RED)
+                _sync_tiles()
+                now = time.monotonic()
+                if (now - last_edit["vol"]) > 1.2:
+                    s_vol.set(self.state["volume"])
+                    l_vol.set(f"{self.state['volume']}%")
+                if (now - last_edit["all"]) > 1.5:
+                    s_all.set(self.state["bri_all"])
+                    l_all.set(f"{self.state['bri_all']}%")
+                root.after(700, _refresh)
+            except Exception:
+                pass
+
+        root.after(700, _refresh)
+
+        def on_close():
+            if self._popup_root is not None:
+                self._popup_root = None
+                try:
+                    root.destroy()
+                except Exception:
+                    pass
+
+        root.protocol("WM_DELETE_WINDOW", on_close)
+        root.bind("<Escape>", lambda _e: on_close())
+        root.bind("<FocusOut>", lambda _e: root.after(120, lambda: on_close() if (self._popup_root and root.focus_displayof() is None) else None))
+        root.update_idletasks()
+        pw = max(350, root.winfo_reqwidth())
+        ph = root.winfo_reqheight()
+        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+        root.geometry(f"{pw}x{ph}+{sw - pw - 16}+{sh - ph - 56}")
+        root.after(30, root.focus_force)
+
+    # ------------------------------------------------------------------
+    # Settings Window (General/MQTT, Interactive Sensor Picker, Monitors, Ambilight)
+    # ------------------------------------------------------------------
+    def _show_settings(self) -> None:
+        if self._tk_root is None:
+            return
+        if self._settings_root is not None:
+            try:
+                self._settings_root.lift()
+                self._settings_root.focus_force()
+                return
+            except Exception:
+                self._settings_root = None
+
+        cfg = load_config(self._config_path)
+        cal = self.brightness.calibration()
+        win = tk.Toplevel(self._tk_root)
+        self._settings_root = win
+        win.title("DeskLink — Ustawienia")
+        win.configure(bg=APPLE_BG)
+        win.attributes("-topmost", True)
+        win.resizable(True, True)
+
+        style = ttk.Style(win)
+        style.theme_use("clam")
+        style.configure("DL.TNotebook", background=APPLE_BG, borderwidth=0)
+        style.configure("DL.TNotebook.Tab", background=APPLE_CARD, foreground=APPLE_SUB, padding=[12, 7], font=(UI_FONT_SEMI, 9), borderwidth=0)
+        style.map("DL.TNotebook.Tab", background=[("selected", APPLE_ELEV)], foreground=[("selected", APPLE_TEXT)])
+        style.configure("DL.TCheckbutton", background=APPLE_BG, foreground=APPLE_TEXT, font=(UI_FONT, 9))
+        style.map("DL.TCheckbutton", background=[("active", APPLE_BG)], indicatorcolor=[("selected", APPLE_GREEN), ("!selected", APPLE_ELEV)])
+
+        tk.Label(win, text="Ustawienia DeskLink", fg=APPLE_TEXT, bg=APPLE_BG, font=(UI_FONT_SEMI, 13)).pack(anchor="w", padx=16, pady=(12, 4))
+        brow = tk.Frame(win, bg=APPLE_BG)
+        brow.pack(side="bottom", fill="x", padx=14, pady=(4, 12))
+        status_lbl = tk.Label(win, text="", fg=APPLE_GREEN, bg=APPLE_BG, font=(UI_FONT, 8))
+        status_lbl.pack(side="bottom", anchor="w", padx=16)
+
+        nb = ttk.Notebook(win, style="DL.TNotebook")
+        nb.pack(fill="both", expand=True, padx=14, pady=(2, 4))
+
+        tab_gen = tk.Frame(nb, bg=APPLE_BG)
+        tab_sens = tk.Frame(nb, bg=APPLE_BG)
+        tab_bri = tk.Frame(nb, bg=APPLE_BG)
+        tab_ambi = tk.Frame(nb, bg=APPLE_BG)
+        nb.add(tab_gen, text="Ogólne i MQTT")
+        nb.add(tab_sens, text="Parametry PC (Czujniki)")
+        nb.add(tab_bri, text="Jasność monitorów")
+        nb.add(tab_ambi, text="Ambilight (HyperHDR)")
+
+        # === TAB 1: Ogólne i MQTT ===
+        form = tk.Frame(tab_gen, bg=APPLE_BG)
+        form.pack(fill="x", padx=10, pady=(8, 4))
+        form.columnconfigure(0, weight=3)
+        form.columnconfigure(1, weight=2)
+
+        def add_field(row, col, label, value, show=None):
+            f = tk.Frame(form, bg=APPLE_BG)
+            f.grid(row=row, column=col, sticky="ew", padx=(0 if col == 0 else 8, 0), pady=2)
+            tk.Label(f, text=label, fg=APPLE_SUB, bg=APPLE_BG, font=(UI_FONT, 8)).pack(anchor="w")
+            var = tk.StringVar(master=win, value=str(value))
+            ent = tk.Entry(
+                f, textvariable=var, bg=APPLE_CARD, fg=APPLE_TEXT, insertbackground=APPLE_TEXT,
+                relief="flat", highlightthickness=1, highlightbackground=APPLE_BORDER, font=(UI_FONT, 9), show=show or "",
+            )
+            ent.pack(fill="x", ipady=4, pady=(2, 0))
+            return var, ent
+
+        v_host, _ = add_field(0, 0, "Broker MQTT (IP / host)", cfg.get("host", "192.168.1.70"))
+        v_port, _ = add_field(0, 1, "Port MQTT", cfg.get("port", 1883))
+        v_user, _ = add_field(1, 0, "Użytkownik MQTT", cfg.get("user", ""))
+        v_pass, _ = add_field(1, 1, "Hasło MQTT", cfg.get("password", ""), show="•")
+        v_name, _ = add_field(2, 0, "Nazwa urządzenia w HA", cfg.get("device_name", ""))
+        v_ns, _ = add_field(2, 1, "Prefix MQTT (auto / winlink / desklink)", cfg.get("mqtt_namespace", "auto"))
+
+        v_auto = tk.BooleanVar(master=win, value=self.backend.get_autostart_enabled())
+        v_ka = tk.BooleanVar(master=win, value=bool(cfg.get("audio_keepalive", True)))
+        v_rem = tk.BooleanVar(master=win, value=bool(cfg.get("remote_input", True)))
+        v_notif = tk.BooleanVar(master=win, value=bool(cfg.get("notifications_enabled", True)))
+        v_notif_snd = tk.BooleanVar(master=win, value=bool(cfg.get("notification_sounds", True)))
+
+        for txt, var in [
+            ("Uruchamiaj automatycznie przy starcie systemu", v_auto),
+            ("Audio Keep-Alive (brak opóźnienia DAC po pauzie)", v_ka),
+            ("Zdalny Touchpad i Klawiatura (serwer WWW :8765)", v_rem),
+            ("Powiadomienia z Home Assistant (toasty / komunikaty)", v_notif),
+            ("Dźwięki powiadomień z Home Assistant", v_notif_snd),
+        ]:
+            ttk.Checkbutton(tab_gen, text=txt, variable=var, style="DL.TCheckbutton").pack(anchor="w", padx=10, pady=2)
+
+        def _test_notify():
+            threading.Thread(
+                target=self.mqtt_agent.notifier.handle_notify,
+                args=('{"title":"DeskLink","message":"Test powiadomienia i dźwięku z Home Assistant!","sound":"chime","popup":true,"duration":5}',),
+                daemon=True,
+            ).start()
+
+        make_apple_btn(
+            tab_gen, "🔔 Testuj powiadomienie + dźwięk", _test_notify,
+            bg=APPLE_CARD, fg=APPLE_CYAN, font=(UI_FONT_SEMI, 9), padx=10, pady=6,
+        ).pack(anchor="w", padx=10, pady=(8, 6))
+
+        # === TAB 2: Interactive Sensor Picker ("Sprawdź dostępne parametry") ===
+        top_s = tk.Frame(tab_sens, bg=APPLE_BG)
+        top_s.pack(fill="x", padx=10, pady=(8, 4))
+        tk.Label(
+            top_s,
+            text="Wybierz parametry wysyłane do HA. Biblioteka sprzętowa (LHM / sysfs) ładuje się TYLKO gdy włączysz czujnik sprzętowy.",
+            fg=APPLE_SUB, bg=APPLE_BG, font=(UI_FONT, 8), wraplength=520, justify="left",
+        ).pack(anchor="w")
+
+        s_btns = tk.Frame(tab_sens, bg=APPLE_BG)
+        s_btns.pack(fill="x", padx=10, pady=(4, 6))
+
+        sensor_vars: dict[str, tk.BooleanVar] = {}
+        sensor_val_labels: dict[str, tk.Label] = {}
+        probe_cache: dict[str, SensorProbeItem] = {}
+
+        # Scrollable sensor list
+        sc_frame = tk.Frame(tab_sens, bg=APPLE_CARD, highlightthickness=1, highlightbackground=APPLE_BORDER)
+        sc_frame.pack(fill="both", expand=True, padx=10, pady=(0, 6))
+        canvas = tk.Canvas(sc_frame, bg=APPLE_CARD, highlightthickness=0, height=260)
+        sb = ttk.Scrollbar(sc_frame, orient="vertical", command=canvas.yview)
+        inner = tk.Frame(canvas, bg=APPLE_CARD)
+        inner.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.create_window((0, 0), window=inner, anchor="nw")
+        canvas.configure(yscrollcommand=sb.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+
+        enabled_cfg = cfg.get("enabled_sensors", {})
+        for idx_s, spec in enumerate(SENSOR_CATALOG):
+            var = tk.BooleanVar(master=win, value=bool(enabled_cfg.get(spec.id, spec.default_enabled)))
+            sensor_vars[spec.id] = var
+            row = tk.Frame(inner, bg=APPLE_CARD)
+            row.pack(fill="x", padx=8, pady=2)
+            cb = tk.Checkbutton(
+                row,
+                text=spec.name,
+                variable=var,
+                bg=APPLE_CARD,
+                fg=APPLE_TEXT,
+                selectcolor=APPLE_ELEV,
+                activebackground=APPLE_CARD,
+                activeforeground=APPLE_TEXT,
+                font=(UI_FONT, 9),
+                width=22,
+                anchor="w",
+            )
+            cb.pack(side="left")
+            src_txt = "Sprzętowy (LHM/sysfs)" if spec.requires_hardware_backend else "Lekki (OS)"
+            src_col = APPLE_AMBER if spec.requires_hardware_backend else APPLE_GREEN
+            tk.Label(row, text=src_txt, fg=src_col, bg=APPLE_CARD, font=(UI_FONT, 8), width=20, anchor="w").pack(side="left")
+            vlbl = tk.Label(row, text="— (kliknij Sprawdź)", fg=APPLE_SUB, bg=APPLE_CARD, font=(MONO_FONT, 8), anchor="w")
+            vlbl.pack(side="left", fill="x", expand=True)
+            sensor_val_labels[spec.id] = vlbl
+
+        def _run_probe():
+            status_lbl.config(text="Skanowanie dostępnych parametrów sprzętowych...", fg=APPLE_CYAN)
+
+            def _bg():
+                res = self.backend.probe_all_sensors(include_hardware=True)
+                probe_cache.clear()
+                probe_cache.update(res)
+
+                def _apply_ui():
+                    avail_cnt = 0
+                    for sid, item in res.items():
+                        lbl = sensor_val_labels.get(sid)
+                        if not lbl:
+                            continue
+                        if item.available:
+                            avail_cnt += 1
+                            u = f" {item.unit}" if item.unit else ""
+                            lbl.config(text=f"✓ {item.value}{u}", fg=APPLE_GREEN)
+                        else:
+                            lbl.config(text=f"✕ {item.reason or 'Niedostępny'}", fg=APPLE_RED)
+                    status_lbl.config(text=f"Skan zakończony: wykryto {avail_cnt}/{len(res)} dostępnych parametrów.", fg=APPLE_GREEN)
+
+                if self._settings_root is not None:
+                    win.after(0, _apply_ui)
+
+            threading.Thread(target=_bg, daemon=True).start()
+
+        def _preset_light():
+            for spec in SENSOR_CATALOG:
+                sensor_vars[spec.id].set(not spec.requires_hardware_backend)
+
+        def _preset_all_avail():
+            if not probe_cache:
+                status_lbl.config(text="Najpierw kliknij 'Sprawdź dostępne parametry'!", fg=APPLE_AMBER)
+                return
+            for sid, item in probe_cache.items():
+                if sid in sensor_vars:
+                    sensor_vars[sid].set(item.available)
+
+        def _apply_sensors_live():
+            new_map = {sid: bool(v.get()) for sid, v in sensor_vars.items()}
+            self.cfg["enabled_sensors"] = new_map
+            disk = load_config(self._config_path)
+            disk["enabled_sensors"] = new_map
+            save_config(disk, self._config_path)
+            self.backend.configure_hardware_sensors(new_map)
+            self.mqtt_agent.publish_discovery()
+            hw_str = "AKTYWNA" if needs_hardware_backend(new_map) else "WYŁĄCZONA (0% narzutu)"
+            status_lbl.config(text=f"Zastosowano czujniki! Biblioteka sprzętowa: {hw_str}", fg=APPLE_GREEN)
+
+        make_apple_btn(s_btns, "🔍 Sprawdź dostępne parametry", _run_probe, bg=APPLE_BLUE, fg="#FFFFFF", font=(UI_FONT_SEMI, 8), padx=8, pady=5).pack(side="left", padx=(0, 4))
+        make_apple_btn(s_btns, "Tylko lekkie", _preset_light, font=(UI_FONT_SEMI, 8), padx=8, pady=5).pack(side="left", padx=2)
+        make_apple_btn(s_btns, "Wszystkie dostępne", _preset_all_avail, font=(UI_FONT_SEMI, 8), padx=8, pady=5).pack(side="left", padx=2)
+        make_apple_btn(s_btns, "Zastosuj teraz", _apply_sensors_live, bg=APPLE_GREEN, fg="#FFFFFF", font=(UI_FONT_SEMI, 8), padx=8, pady=5).pack(side="right")
+
+        # === TAB 3: Jasność monitorów ===
+        bform = tk.Frame(tab_bri, bg=APPLE_BG)
+        bform.pack(fill="x", padx=10, pady=(10, 6))
+        v_ext_off = tk.StringVar(master=win, value=str(cal["ext_offset"]))
+        v_ext_mul = tk.StringVar(master=win, value=f"{cal['ext_multiplier']:.2f}")
+        v_ext_min = tk.StringVar(master=win, value=str(cal["ext_min"]))
+        v_ext_max = tk.StringVar(master=win, value=str(cal["ext_max"]))
+        v_lap_min = tk.StringVar(master=win, value=str(cal["laptop_min"]))
+        v_lap_max = tk.StringVar(master=win, value=str(cal["laptop_max"]))
+        v_sys_min = tk.StringVar(master=win, value=str(cal["sys_min"]))
+        v_sys_max = tk.StringVar(master=win, value=str(cal["sys_max"]))
+        v_fn_sync = tk.BooleanVar(master=win, value=bool(cfg.get("sync_laptop_keys", True)))
+
+        for r, (lbl, var) in enumerate([
+            ("Monitor zew. Offset (%):", v_ext_off),
+            ("Monitor zew. Mnożnik:", v_ext_mul),
+            ("Monitor zew. Min (%):", v_ext_min),
+            ("Monitor zew. Max (%):", v_ext_max),
+            ("Laptop Min (%):", v_lap_min),
+            ("Laptop Max (%):", v_lap_max),
+            ("Auto Min (%):", v_sys_min),
+            ("Auto Max (%):", v_sys_max),
+        ]):
+            tk.Label(bform, text=lbl, fg=APPLE_TEXT, bg=APPLE_BG, font=(UI_FONT, 9)).grid(row=r, column=0, sticky="w", pady=3, padx=(0, 10))
+            tk.Entry(bform, textvariable=var, bg=APPLE_CARD, fg=APPLE_TEXT, relief="flat", width=10, font=(UI_FONT, 9)).grid(row=r, column=1, sticky="w", pady=3)
+
+        ttk.Checkbutton(tab_bri, text="Synchronizuj 2. ekran z przyciskami jasności laptopa (Fn)", variable=v_fn_sync, style="DL.TCheckbutton").pack(anchor="w", padx=10, pady=6)
+
+        # === TAB 4: Ambilight (HyperHDR) ===
+        v_ambi_en = tk.BooleanVar(master=win, value=bool(cfg.get("ambilight_enabled", False)))
+        v_ambi_port = tk.StringVar(master=win, value=str(cfg.get("ambilight_port", 8090)))
+        v_ambi_off = tk.BooleanVar(master=win, value=bool(cfg.get("ambilight_auto_off_on_display_off", True)))
+        v_ambi_res = tk.BooleanVar(master=win, value=bool(cfg.get("ambilight_auto_resume", True)))
+
+        bin_path = find_hyperhdr_binary()
+        bin_txt = f"Znaleziono binarkę HyperHDR: {bin_path}" if bin_path else "Brak binarki vendor/hyperhdr (pobierz przez fetch_vendors.py lub paczkę Release)"
+        tk.Label(tab_ambi, text=bin_txt, fg=APPLE_GREEN if bin_path else APPLE_AMBER, bg=APPLE_BG, font=(UI_FONT, 8), wraplength=500, justify="left").pack(anchor="w", padx=10, pady=(10, 8))
+
+        ttk.Checkbutton(tab_ambi, text="Włącz wbudowany Ambilight (HyperHDR) — gdy wyłączone: 0% CPU / 0 MB RAM", variable=v_ambi_en, style="DL.TCheckbutton").pack(anchor="w", padx=10, pady=3)
+        ttk.Checkbutton(tab_ambi, text="Automatycznie gaś LED-y przy wygaszeniu ekranu / uśpieniu", variable=v_ambi_off, style="DL.TCheckbutton").pack(anchor="w", padx=10, pady=3)
+        ttk.Checkbutton(tab_ambi, text="Automatycznie wznawiaj LED-y po wybudzeniu ekranu", variable=v_ambi_res, style="DL.TCheckbutton").pack(anchor="w", padx=10, pady=3)
+
+        p_row = tk.Frame(tab_ambi, bg=APPLE_BG)
+        p_row.pack(fill="x", padx=10, pady=8)
+        tk.Label(p_row, text="Port JSON-RPC / WebUI HyperHDR:", fg=APPLE_TEXT, bg=APPLE_BG, font=(UI_FONT, 9)).pack(side="left", padx=(0, 8))
+        tk.Entry(p_row, textvariable=v_ambi_port, bg=APPLE_CARD, fg=APPLE_TEXT, relief="flat", width=8, font=(UI_FONT, 9)).pack(side="left")
+
+        make_apple_btn(
+            tab_ambi, "🌐 Otwórz konfigurator stref / WLED HyperHDR (WebUI)",
+            lambda: webbrowser.open(f"http://127.0.0.1:{v_ambi_port.get().strip() or '8090'}"),
+            bg=APPLE_CARD, fg=APPLE_CYAN, font=(UI_FONT_SEMI, 9), padx=10, pady=6,
+        ).pack(anchor="w", padx=10, pady=6)
+
+        def on_close():
+            if self._settings_root is not None:
+                self._settings_root = None
+                try:
+                    win.destroy()
+                except Exception:
+                    pass
+
+        def on_save():
+            try:
+                port = int(v_port.get().strip() or "1883")
+                ambi_port = int(v_ambi_port.get().strip() or "8090")
+            except ValueError:
+                status_lbl.config(text="Port musi być liczbą!", fg=APPLE_RED)
+                return
+            new_cfg = load_config(self._config_path)
+            new_cfg.update(
+                {
+                    "host": v_host.get().strip() or "192.168.1.70",
+                    "port": port,
+                    "user": v_user.get().strip(),
+                    "password": v_pass.get(),
+                    "device_name": v_name.get().strip(),
+                    "mqtt_namespace": v_ns.get().strip() or "auto",
+                    "audio_keepalive": bool(v_ka.get()),
+                    "remote_input": bool(v_rem.get()),
+                    "notifications_enabled": bool(v_notif.get()),
+                    "notification_sounds": bool(v_notif_snd.get()),
+                    "ambilight_enabled": bool(v_ambi_en.get()),
+                    "ambilight_port": ambi_port,
+                    "ambilight_auto_off_on_display_off": bool(v_ambi_off.get()),
+                    "ambilight_auto_resume": bool(v_ambi_res.get()),
+                    "sync_laptop_keys": bool(v_fn_sync.get()),
+                    "bri_ext_offset": int(round(float(v_ext_off.get() or 0))),
+                    "bri_ext_multiplier": float(v_ext_mul.get() or 1.0),
+                    "bri_ext_min": int(round(float(v_ext_min.get() or 0))),
+                    "bri_ext_max": int(round(float(v_ext_max.get() or 100))),
+                    "bri_laptop_min": int(round(float(v_lap_min.get() or 0))),
+                    "bri_laptop_max": int(round(float(v_lap_max.get() or 100))),
+                    "bri_sys_min": int(round(float(v_sys_min.get() or 0))),
+                    "bri_sys_max": int(round(float(v_sys_max.get() or 100))),
+                    "enabled_sensors": {sid: bool(v.get()) for sid, v in sensor_vars.items()},
+                }
+            )
+            save_config(new_cfg, self._config_path)
+            self.backend.set_autostart_enabled(bool(v_auto.get()))
+            on_close()
+            threading.Thread(target=self._on_restart, daemon=True).start()
+
+        make_apple_btn(brow, "Zapisz i uruchom ponownie", on_save, bg=APPLE_GREEN, fg="#FFFFFF", padx=12, pady=6).pack(side="left", expand=True, fill="x", padx=(0, 6))
+        make_apple_btn(brow, "Anuluj", on_close, bg=APPLE_CARD, padx=14, pady=6).pack(side="right")
+
+        win.protocol("WM_DELETE_WINDOW", on_close)
+        win.bind("<Escape>", lambda _e: on_close())
+        win.geometry("620x520")
+        win.after(40, win.focus_force)
+
+    # ------------------------------------------------------------------
+    # Advanced DDC/CI Monitor Panel
+    # ------------------------------------------------------------------
+    def _show_advanced(self) -> None:
+        if self._tk_root is None:
+            return
+        if self._advanced_root is not None:
+            try:
+                self._advanced_root.lift()
+                self._advanced_root.focus_force()
+                return
+            except Exception:
+                self._advanced_root = None
+
+        win = tk.Toplevel(self._tk_root)
+        self._advanced_root = win
+        win.title("DeskLink — Opcje zaawansowane monitora (DDC/CI)")
+        win.configure(bg=APPLE_BG)
+        win.attributes("-topmost", True)
+
+        status_var = tk.StringVar(master=win, value="Odczytywanie monitora DDC/CI...")
+        tk.Label(win, text="Opcje zaawansowane monitora (DDC/CI)", fg=APPLE_TEXT, bg=APPLE_BG, font=(UI_FONT_SEMI, 12)).pack(anchor="w", padx=16, pady=(12, 2))
+        tk.Label(win, textvariable=status_var, fg=APPLE_SUB, bg=APPLE_BG, font=(UI_FONT, 8)).pack(anchor="w", padx=16, pady=(0, 8))
+        body = tk.Frame(win, bg=APPLE_BG)
+        body.pack(fill="both", expand=True, padx=14, pady=(0, 14))
+
+        def _render(mons):
+            if self._advanced_root is None:
+                return
+            for w in body.winfo_children():
+                w.destroy()
+            if not mons:
+                status_var.set("Nie wykryto monitora z obsługą DDC/CI.")
+                return
+            mon = mons[0]
+            status_var.set(f"Monitor: {mon.name} · kodów VCP: {len(mon.vcp_caps)}")
+            card = tk.Frame(body, bg=APPLE_CARD, highlightthickness=1, highlightbackground=APPLE_BORDER)
+            card.pack(fill="x", pady=4)
+            for code, lbl, col in ((0x10, "Jasność (0x10)", APPLE_AMBER), (0x12, "Kontrast (0x12)", APPLE_CYAN), (0x62, "Głośność monitora (0x62)", APPLE_BLUE)):
+                if code in mon.values:
+                    cur, mx = mon.values[code]
+                    pct = max(0, min(100, round(cur * 100 / max(1, mx))))
+                    row = tk.Frame(card, bg=APPLE_CARD)
+                    row.pack(fill="x", padx=12, pady=6)
+                    tk.Label(row, text=lbl, fg=APPLE_TEXT, bg=APPLE_CARD, font=(UI_FONT, 9)).pack(anchor="w")
+                    ApplePillSlider(
+                        row, value=pct, accent=col, bg=APPLE_CARD, height=22,
+                        on_change=lambda iv, c=code, m=mon.index, mxv=mx: threading.Thread(
+                            target=self.backend.ddc_set_vcp, args=(m, c, round(iv * mxv / 100)), daemon=True
+                        ).start(),
+                    ).pack(fill="x")
+
+        def _load():
+            mons = self.backend.ddc_probe_monitors()
+            if self._advanced_root is not None:
+                win.after(0, lambda: _render(mons))
+
+        threading.Thread(target=_load, daemon=True).start()
+
+        def on_close():
+            self._advanced_root = None
+            try:
+                win.destroy()
+            except Exception:
+                pass
+
+        win.protocol("WM_DELETE_WINDOW", on_close)
+        win.bind("<Escape>", lambda _e: on_close())
+        win.geometry("460x320")

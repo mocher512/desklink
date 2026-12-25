@@ -1,0 +1,108 @@
+name: Build & Release DeskLink
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [ubuntu-22.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+      - name: Run tests
+        run: pytest -v
+
+  build-windows:
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Windows & build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[windows,build]"
+      - name: Fetch LibreHardwareMonitorLib.dll & HyperHDR (MIT)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python build/fetch_vendors.py --platform windows
+      - name: Build standalone Windows bundle (--onedir)
+        run: pyinstaller --noconfirm build/desklink.spec
+      - name: Package zip
+        shell: pwsh
+        run: |
+          Copy-Item build/scripts/install-windows.ps1 dist/DeskLink/
+          Copy-Item config.example.json dist/DeskLink/
+          Compress-Archive -Path dist/DeskLink -DestinationPath desklink-windows-x64.zip -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desklink-windows-x64
+          path: desklink-windows-x64.zip
+
+  build-linux:
+    needs: test
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install system libs for Tkinter/tray
+        run: sudo apt-get update && sudo apt-get install -y python3-tk libgirepository1.0-dev
+      - name: Install Linux & build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[linux,build]"
+      - name: Fetch HyperHDR Linux (MIT)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 build/fetch_vendors.py --platform linux
+      - name: Build standalone Linux bundle (--onedir)
+        run: pyinstaller --noconfirm build/desklink.spec
+      - name: Package tar.gz
+        run: |
+          cp build/scripts/install-linux.sh dist/desklink/
+          chmod +x dist/desklink/install-linux.sh
+          cp config.example.json dist/desklink/
+          tar -czf desklink-linux-x64.tar.gz -C dist desklink
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desklink-linux-x64
+          path: desklink-linux-x64.tar.gz
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-windows, build-linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Create checksums and publish GitHub Release
+        run: |
+          cp artifacts/desklink-windows-x64/desklink-windows-x64.zip .
+          cp artifacts/desklink-linux-x64/desklink-linux-x64.tar.gz .
+          sha256sum desklink-windows-x64.zip desklink-linux-x64.tar.gz > SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            desklink-windows-x64.zip
+            desklink-linux-x64.tar.gz
+            SHA256SUMS.txt

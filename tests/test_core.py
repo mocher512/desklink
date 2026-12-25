@@ -1,0 +1,218 @@
+"""Unit tests for DeskLink core, selective hardware loading, notifications, Ambilight & sysfs telemetry."""
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+
+from desklink.ambilight import HyperHDRManager
+from desklink.backends.base import NotificationRequest, PlatformBackend
+from desklink.backends.linux.telemetry import RaplReader, read_battery_power, read_drm_gpu, read_hwmon
+from desklink.backends.windows.display import parse_ddc_vcp_caps
+from desklink.brightness import compute_circadian_brightness, get_brightness_calibration, map_brightness
+from desklink.config import default_config, load_config, resolve_identity
+from desklink.mqtt_agent import SmartPublisher
+from desklink.notifications import NotificationManager, parse_notification_payload
+from desklink.sensors import default_enabled_sensors, get_required_hw_groups, needs_hardware_backend
+from desklink.sound_gen import get_preset_wav
+from desklink.state import AppState
+
+
+class TestZeroOverheadAndSensors(unittest.TestCase):
+    def test_defaults_have_zero_hardware_overhead(self):
+        cfg = default_config()
+        self.assertFalse(cfg["ambilight_enabled"])
+        self.assertFalse(needs_hardware_backend(cfg["enabled_sensors"]))
+        self.assertEqual(get_required_hw_groups(cfg["enabled_sensors"]), set())
+
+    def test_selective_hw_groups_only_open_needed_subsystem(self):
+        enabled = default_enabled_sensors()
+        enabled["cpu_temp"] = True
+        self.assertTrue(needs_hardware_backend(enabled))
+        self.assertEqual(get_required_hw_groups(enabled), {"cpu"})
+
+        enabled["fan_rpm"] = True
+        self.assertEqual(get_required_hw_groups(enabled), {"cpu", "motherboard"})
+
+    def test_legacy_winlink_v2_migration(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "config.json"
+            p.write_text(
+                json.dumps(
+                    {
+                        "host": "192.168.1.70",
+                        "device_name": "VivoBook",
+                        "lhm_enabled": False,
+                        "send_temps": True,
+                        "send_power": True,
+                        "send_disk": False,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cfg = load_config(p)
+            self.assertFalse(needs_hardware_backend(cfg["enabled_sensors"]))
+            self.assertFalse(cfg["enabled_sensors"]["disk_c"])
+            self.assertFalse(cfg["enabled_sensors"]["cpu_temp"])
+
+    def test_identity_namespace(self):
+        cfg = default_config()
+        cfg["device_name"] = "MultiPC"
+        cfg["mqtt_namespace"] = "winlink"
+        ident = resolve_identity(cfg)
+        self.assertEqual(ident["dev_id"], "winlink_multipc")
+        self.assertEqual(ident["prefix"], "winlink/multipc")
+
+
+class TestBrightnessAndDdc(unittest.TestCase):
+    def test_calibration_mapping(self):
+        cal = get_brightness_calibration(
+            {"bri_ext_offset": -10, "bri_ext_multiplier": 1.2, "bri_ext_min": 5, "bri_ext_max": 95, "bri_laptop_min": 10, "bri_laptop_max": 90}
+        )
+        self.assertEqual(map_brightness(50, cal), (50, 50))
+        self.assertEqual(map_brightness(0, cal), (10, 5))
+        self.assertEqual(map_brightness(100, cal), (90, 95))
+
+    def test_circadian_curve(self):
+        night = time.struct_time((2026, 1, 1, 2, 0, 0, 0, 1, 0))
+        noon = time.struct_time((2026, 1, 1, 12, 0, 0, 0, 1, 0))
+        self.assertEqual(compute_circadian_brightness(night), 4)
+        self.assertEqual(compute_circadian_brightness(noon), 90)
+
+    def test_vcp_caps_parser(self):
+        caps = "(prot(monitor)type(LCD)model(LG32)vcp(10 12 14(05 08 0B) 60(0F 11 12)))"
+        parsed = parse_ddc_vcp_caps(caps)
+        self.assertIn(0x10, parsed)
+        self.assertEqual(parsed[0x14], [0x05, 0x08, 0x0B])
+        self.assertEqual(parsed[0x60], [0x0F, 0x11, 0x12])
+
+
+class TestSmartPublisher(unittest.TestCase):
+    def test_delta_active_min_and_max_age(self):
+        sent = []
+        pub = SmartPublisher(lambda k, v, r: sent.append((k, v)))
+        self.assertTrue(pub.publish_if_needed("cpu", 10.0, delta=5.0, max_age=30.0, now=100.0))
+        self.assertFalse(pub.publish_if_needed("cpu", 12.0, delta=5.0, max_age=30.0, now=105.0))
+        self.assertTrue(pub.publish_if_needed("cpu", 16.0, delta=5.0, max_age=30.0, now=106.0))
+        self.assertTrue(pub.publish_if_needed("cpu", 16.0, delta=5.0, max_age=30.0, now=140.0))
+        self.assertEqual(len(sent), 3)
+
+
+class TestNotificationsAndSound(unittest.TestCase):
+    def test_parse_plain_and_json_payloads(self):
+        r1 = parse_notification_payload("Pranie skonczone!")
+        self.assertEqual(r1.title, "Home Assistant")
+        self.assertEqual(r1.message, "Pranie skonczone!")
+        self.assertEqual(r1.sound, "default")
+
+        r2 = parse_notification_payload('{"title":"Alarm","message":"Drzwi otwarte","sound":"alarm","popup":true,"duration":12}')
+        self.assertEqual(r2.title, "Alarm")
+        self.assertEqual(r2.sound, "alarm")
+        self.assertTrue(r2.popup)
+        self.assertEqual(r2.duration, 12)
+
+    def test_sound_presets_generate_valid_wav(self):
+        for preset in ("default", "chime", "ding", "beep", "alarm"):
+            data = get_preset_wav(preset)
+            self.assertIsNotNone(data)
+            self.assertTrue(data.startswith(b"RIFF"))
+            self.assertIn(b"WAVE", data[:16])
+        self.assertIsNone(get_preset_wav("none"))
+
+    def test_notification_manager_respects_toggles(self):
+        backend = MagicMock(spec=PlatformBackend)
+        backend.show_notification.return_value = True
+        state = AppState()
+        banners = []
+        mgr = NotificationManager(
+            {"notifications_enabled": True, "notification_sounds": False},
+            state,
+            backend,
+            on_popup_banner=banners.append,
+        )
+        mgr.handle_notify('{"title":"Test","message":"Hej","sound":"chime","popup":true}')
+        backend.show_notification.assert_called_once()
+        backend.play_sound.assert_not_called()
+        self.assertEqual(len(banners), 1)
+
+        state["notifications_enabled"] = False
+        self.assertFalse(mgr.handle_notify("Ignored"))
+
+
+class TestAmbilightLazy(unittest.TestCase):
+    def test_hyperhdr_never_starts_when_disabled(self):
+        cfg = default_config()
+        cfg["ambilight_enabled"] = False
+        state = AppState()
+        mgr = HyperHDRManager(cfg, state, lambda *_: None, lambda: None)
+        self.assertFalse(mgr.start())
+        self.assertFalse(state["ambilight_running"])
+
+
+class TestLinuxSysfsTelemetry(unittest.TestCase):
+    def test_mock_hwmon_rapl_battery_drm(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # hwmon CPU + NVMe + Fan
+            hw0 = root / "hwmon" / "hwmon0"
+            hw0.mkdir(parents=True)
+            (hw0 / "name").write_text("coretemp\n")
+            (hw0 / "temp1_label").write_text("Package id 0\n")
+            (hw0 / "temp1_input").write_text("54500\n")
+
+            hw1 = root / "hwmon" / "hwmon1"
+            hw1.mkdir(parents=True)
+            (hw1 / "name").write_text("nvme\n")
+            (hw1 / "temp1_input").write_text("41000\n")
+
+            hw2 = root / "hwmon" / "hwmon2"
+            hw2.mkdir(parents=True)
+            (hw2 / "name").write_text("nct6775\n")
+            (hw2 / "temp1_label").write_text("SYSTIN\n")
+            (hw2 / "temp1_input").write_text("36000\n")
+            (hw2 / "fan1_input").write_text("1250\n")
+
+            res = read_hwmon({"cpu", "storage", "motherboard"}, root=root / "hwmon")
+            self.assertEqual(res["cpu_temp"], 54.5)
+            self.assertEqual(res["disk_temp"], 41.0)
+            self.assertEqual(res["mb_temp"], 36.0)
+            self.assertEqual(res["fan_rpm"], 1250)
+
+            # Battery power
+            bat = root / "psy" / "BAT0"
+            bat.mkdir(parents=True)
+            (bat / "power_now").write_text("14500000\n")
+            self.assertEqual(read_battery_power(root=root / "psy"), 14.5)
+
+            # DRM GPU
+            dev = root / "drm" / "card0" / "device"
+            dev.mkdir(parents=True)
+            (dev / "gpu_busy_percent").write_text("33\n")
+            (dev / "mem_info_vram_used").write_text("2000\n")
+            (dev / "mem_info_vram_total").write_text("8000\n")
+            drm = read_drm_gpu(root=root / "drm")
+            self.assertEqual(drm["gpu"], 33.0)
+            self.assertEqual(drm["gpu_vram"], 25.0)
+
+            # RAPL
+            rapl_zone = root / "rapl" / "intel-rapl:0"
+            rapl_zone.mkdir(parents=True)
+            (rapl_zone / "name").write_text("package-0\n")
+            (rapl_zone / "energy_uj").write_text("1000000\n")
+            reader = RaplReader(root=root / "rapl")
+            reader.read_watts()
+            time.sleep(0.08)
+            (rapl_zone / "energy_uj").write_text("2000000\n")
+            w = reader.read_watts()
+            self.assertIsNotNone(w["cpu_power"])
+            self.assertGreater(w["cpu_power"], 0.0)
+
+
+if __name__ == "__main__":
+    unittest.main()
