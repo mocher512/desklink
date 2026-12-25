@@ -1,20 +1,36 @@
-"""Cross-platform System Tray icon renderer & pystray controller."""
+"""Cross-platform System Tray icon renderer & pystray controller.
+
+On Windows includes 1:1 WinLink power features:
+- Fixed tray icon ID (Windows 11 remembers pinned taskbar icon across restarts)
+- Hover-tracked mouse wheel over tray icon -> smooth +/- 5% brightness control
+- Single-click -> open Control Center popup; Double-click -> toggle Auto-Brightness + Ambient Sync
+"""
 from __future__ import annotations
 
+import ctypes
 import logging
 import sys
 import threading
+import time
 import webbrowser
 from typing import Callable, Optional
 
 from PIL import Image, ImageDraw, ImageFont
 
 from desklink.ambilight import HyperHDRManager
-from desklink.brightness import BrightnessController, is_brightness_calibration_active
+from desklink.brightness import BrightnessController, is_brightness_calibration_active, map_brightness
 from desklink.mqtt_agent import MqttAgent
 from desklink.state import AppState
 
 log = logging.getLogger("desklink.ui.tray")
+
+_hover_state = {"ts": 0.0, "x": -9999, "y": -9999}
+
+
+def get_tray_hover_x() -> Optional[int]:
+    if _hover_state["x"] > 0 and (time.monotonic() - _hover_state["ts"]) < 5.0:
+        return int(_hover_state["x"])
+    return None
 
 
 def _load_font(size: int):
@@ -69,6 +85,8 @@ def make_tray_image(
     draw.ellipse([4, 2, 20, 17], fill=bulb_fill, outline=(22, 22, 24, 255), width=2)
     draw.rectangle([8, 16, 16, 20], fill=bulb_fill)
     draw.rounded_rectangle([8, 19, 16, 24], radius=2, fill=(210, 210, 215, 255) if lg32_sync else (99, 99, 102, 255))
+    if lg32_sync:
+        draw.ellipse([9, 6, 15, 12], fill=(255, 248, 200, 255))
 
     # Top-right green dot when Auto-Brightness active
     if auto_on:
@@ -105,6 +123,173 @@ class TrayController:
         self._on_open_advanced = on_open_advanced
         self._on_quit = on_quit
         self._icon = None
+        self._stop_event = threading.Event()
+        self._scroll_lock = threading.Lock()
+        self._scroll_pending: dict[str, Optional[int]] = {"val": None}
+        self._scroll_event = threading.Event()
+        self._hook_proc_ref = None
+
+    def _toggle_auto_and_ambient(self) -> None:
+        nxt = not self.state["auto_brightness"]
+        self.brightness.set_auto_brightness(nxt, manual_pause=False)
+        if nxt:
+            self.brightness.set_lg32_sync(True)
+            if self.ambilight.enabled:
+                self.ambilight.set_sync_brightness(True)
+
+    def _patch_win32_tray(self, icon) -> None:
+        """Use fixed tray ID (Win11 pin persistence), hover tracking, single-click popup & double-click Auto."""
+        from ctypes import wintypes as wt
+        from pystray._util import win32 as _pystray_win32
+
+        WM_MOUSEMOVE = 0x0200
+        WM_LBUTTONUP = 0x0202
+        WM_LBUTTONDBLCLK = 0x0203
+        FIXED_TRAY_ID = 1001
+
+        def _fixed_message(code, flags, **kwargs):
+            _pystray_win32.Shell_NotifyIcon(
+                code,
+                _pystray_win32.NOTIFYICONDATAW(
+                    cbSize=ctypes.sizeof(_pystray_win32.NOTIFYICONDATAW),
+                    hWnd=icon._hwnd,
+                    hID=FIXED_TRAY_ID,
+                    uFlags=flags,
+                    **kwargs,
+                ),
+            )
+
+        icon._message = _fixed_message
+        orig_on_notify = icon._on_notify
+        click_state: dict = {"last_up": 0.0, "timer": None, "ignore_next_up": False}
+
+        def _wrapped_on_notify(wparam, lparam):
+            if lparam == WM_MOUSEMOVE:
+                pt = wt.POINT()
+                if ctypes.windll.user32.GetCursorPos(ctypes.byref(pt)):
+                    _hover_state["ts"] = time.monotonic()
+                    _hover_state["x"] = pt.x
+                    _hover_state["y"] = pt.y
+                return 0
+            if lparam == WM_LBUTTONDBLCLK:
+                if click_state["timer"] is not None:
+                    click_state["timer"].cancel()
+                    click_state["timer"] = None
+                click_state["last_up"] = 0.0
+                click_state["ignore_next_up"] = True
+                threading.Thread(target=self._toggle_auto_and_ambient, daemon=True).start()
+                return 0
+            if lparam == WM_LBUTTONUP:
+                if click_state["ignore_next_up"]:
+                    click_state["ignore_next_up"] = False
+                    return 0
+                now = time.monotonic()
+                if (now - click_state["last_up"]) < 0.35:
+                    if click_state["timer"] is not None:
+                        click_state["timer"].cancel()
+                        click_state["timer"] = None
+                    click_state["last_up"] = 0.0
+                    threading.Thread(target=self._toggle_auto_and_ambient, daemon=True).start()
+                else:
+                    click_state["last_up"] = now
+                    t = threading.Timer(0.32, self._on_open_popup)
+                    t.daemon = True
+                    click_state["timer"] = t
+                    t.start()
+                return 0
+            return orig_on_notify(wparam, lparam)
+
+        icon._on_notify = _wrapped_on_notify
+        if hasattr(icon, "_message_handlers"):
+            icon._message_handlers[_pystray_win32.WM_NOTIFY] = _wrapped_on_notify
+
+    def _start_win32_scroll_hook(self) -> None:
+        from ctypes import wintypes as wt
+
+        class _MSLLHOOKSTRUCT(ctypes.Structure):
+            _fields_ = [
+                ("pt", wt.POINT),
+                ("mouseData", wt.DWORD),
+                ("flags", wt.DWORD),
+                ("time", wt.DWORD),
+                ("dwExtraInfo", ctypes.c_size_t),
+            ]
+
+        WH_MOUSE_LL = 14
+        WM_MOUSEWHEEL = 0x020A
+        user32 = ctypes.windll.user32
+        HOOKPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int, wt.WPARAM, wt.LPARAM)
+        user32.SetWindowsHookExW.argtypes = [ctypes.c_int, HOOKPROC, wt.HINSTANCE, wt.DWORD]
+        user32.SetWindowsHookExW.restype = wt.HHOOK
+        user32.CallNextHookEx.argtypes = [wt.HHOOK, ctypes.c_int, wt.WPARAM, wt.LPARAM]
+        user32.CallNextHookEx.restype = ctypes.c_ssize_t
+        user32.UnhookWindowsHookEx.argtypes = [wt.HHOOK]
+
+        def _scroll_worker():
+            while not self._stop_event.is_set():
+                if not self._scroll_event.wait(0.5):
+                    continue
+                self._scroll_event.clear()
+                time.sleep(0.06)
+                with self._scroll_lock:
+                    val = self._scroll_pending["val"]
+                    self._scroll_pending["val"] = None
+                if val is not None:
+                    tv_only = bool((self.cfg.get("tv_mqtt_prefix") or "").strip()) and not self.state["has_laptop"] and not self.state["has_ext"]
+                    if tv_only:
+                        self.mqtt_agent.set_tv_contrast(val)
+                    else:
+                        self.brightness.set_brightness_target("all", val)
+
+        def _on_mouse(nCode, wParam, lParam):
+            if nCode >= 0 and wParam == WM_MOUSEWHEEL and self._icon is not None and getattr(self._icon, "visible", False):
+                try:
+                    now = time.monotonic()
+                    if (now - _hover_state["ts"]) < 3.0:
+                        pt = wt.POINT()
+                        if user32.GetCursorPos(ctypes.byref(pt)):
+                            if abs(pt.x - _hover_state["x"]) <= 40 and abs(pt.y - _hover_state["y"]) <= 40:
+                                _hover_state["ts"] = now
+                                ms = ctypes.cast(lParam, ctypes.POINTER(_MSLLHOOKSTRUCT)).contents
+                                delta = ctypes.c_short((ms.mouseData >> 16) & 0xFFFF).value
+                                step = 5 if delta > 0 else -5
+                                with self._scroll_lock:
+                                    tv_only = bool((self.cfg.get("tv_mqtt_prefix") or "").strip()) and not self.state["has_laptop"] and not self.state["has_ext"]
+                                    base_cur = self.state["tv_contrast"] if tv_only else self.state["bri_all"]
+                                    cur = self._scroll_pending["val"] if self._scroll_pending["val"] is not None else base_cur
+                                    nxt = max(0, min(100, cur + step))
+                                    self._scroll_pending["val"] = nxt
+                                    if tv_only:
+                                        self.state["tv_contrast"] = nxt
+                                    else:
+                                        self.state["bri_all"] = nxt
+                                        lap_v, ext_v = map_brightness(nxt, self.brightness.calibration())
+                                        if self.state["has_ext"]:
+                                            self.state["bri_ext"] = ext_v
+                                        if self.state["has_laptop"]:
+                                            self.state["bri_laptop"] = lap_v
+                                self._scroll_event.set()
+                                threading.Thread(target=self.update, daemon=True).start()
+                                return 1
+                except Exception:
+                    pass
+            return user32.CallNextHookEx(None, nCode, wParam, lParam)
+
+        def _hook_thread():
+            self._hook_proc_ref = HOOKPROC(_on_mouse)
+            hhook = user32.SetWindowsHookExW(WH_MOUSE_LL, self._hook_proc_ref, None, 0)
+            if not hhook:
+                log.warning("Tray scroll hook failed to install")
+                return
+            log.info("Tray scroll-wheel brightness hook active (hover-tracked, +/-5%%)")
+            msg = wt.MSG()
+            while not self._stop_event.is_set() and user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                user32.TranslateMessage(ctypes.byref(msg))
+                user32.DispatchMessageW(ctypes.byref(msg))
+            user32.UnhookWindowsHookEx(hhook)
+
+        threading.Thread(target=_scroll_worker, daemon=True, name="DeskLinkScrollBri").start()
+        threading.Thread(target=_hook_thread, daemon=True, name="DeskLinkScrollHook").start()
 
     def update(self) -> None:
         if self._icon is None or not getattr(self._icon, "visible", False):
@@ -123,8 +308,10 @@ class TrayController:
                 self.state["ambilight_on"] if self.ambilight.enabled else False,
             )
             ha_str = "Online" if self.state["mqtt_connected"] else "OFFLINE"
+            auto_str = "A:WL" if self.state["auto_brightness"] else "A:WYL"
+            sync_str = "S:WL" if self.state["lg32_sync"] else "S:WYL"
             tip = (
-                f"DeskLink ({ha_str}) | Jasn:{bri}% Glos:{self.state['volume']}% | "
+                f"DeskLink ({ha_str} | {auto_str} {sync_str}) | Jasn:{bri}% Glos:{self.state['volume']}% | "
                 f"CPU:{self.state['cpu']:.0f}% RAM:{self.state['ram']:.0f}% GPU:{self.state['gpu']:.0f}%"
             )
             self._icon.title = tip[:124]
@@ -140,12 +327,12 @@ class TrayController:
         items = [
             pystray.MenuItem("Otwórz panel DeskLink", lambda i, it: self._on_open_popup(), default=True),
             pystray.MenuItem(
-                "Auto jasność",
-                lambda i, it: _bg(self.brightness.set_auto_brightness, not self.state["auto_brightness"]),
+                "Auto jasność (Włącz / Wyłącz)",
+                lambda i, it: _bg(self._toggle_auto_and_ambient),
                 checked=lambda item: self.state["auto_brightness"],
             ),
             pystray.MenuItem(
-                "Synchro Ambient",
+                "Synchro Ambient (podświetlenie / lampka HA)",
                 lambda i, it: _bg(self.brightness.set_lg32_sync, not self.state["lg32_sync"]),
                 checked=lambda item: self.state["lg32_sync"],
             ),
@@ -174,6 +361,11 @@ class TrayController:
             pystray.MenuItem("Opcje zaawansowane (Monitor DDC/CI)...", lambda i, it: self._on_open_advanced()),
             pystray.MenuItem("Ustawienia (MQTT / Czujniki / Ambilight)...", lambda i, it: self._on_open_settings()),
             pystray.Menu.SEPARATOR,
+            pystray.MenuItem("Jasność 20%", lambda i, it: _bg(self.brightness.set_brightness_target, "all", 20)),
+            pystray.MenuItem("Jasność 50%", lambda i, it: _bg(self.brightness.set_brightness_target, "all", 50)),
+            pystray.MenuItem("Jasność 80%", lambda i, it: _bg(self.brightness.set_brightness_target, "all", 80)),
+            pystray.MenuItem("Jasność 100%", lambda i, it: _bg(self.brightness.set_brightness_target, "all", 100)),
+            pystray.Menu.SEPARATOR,
             pystray.MenuItem("Play / Pauza", lambda i, it: _bg(self.mqtt_agent.backend.send_media_key, "play_pause")),
             pystray.MenuItem("Następny utwór", lambda i, it: _bg(self.mqtt_agent.backend.send_media_key, "next")),
             pystray.MenuItem("Poprzedni utwór", lambda i, it: _bg(self.mqtt_agent.backend.send_media_key, "prev")),
@@ -195,13 +387,24 @@ class TrayController:
         )
 
         def _setup(icon):
+            if sys.platform == "win32":
+                try:
+                    self._patch_win32_tray(icon)
+                except Exception as ex:
+                    log.warning("Win32 tray patch error: %s", ex)
             icon.visible = True
             self.update()
+            if sys.platform == "win32":
+                try:
+                    self._start_win32_scroll_hook()
+                except Exception as ex:
+                    log.warning("Win32 scroll hook error: %s", ex)
             log.info("System tray icon is visible")
 
         self._icon.run(setup=_setup)
 
     def stop(self) -> None:
+        self._stop_event.set()
         if self._icon is not None:
             try:
                 self._icon.stop()

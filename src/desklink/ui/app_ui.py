@@ -1,8 +1,10 @@
 """Single-thread Tkinter UI: Control Center Popup, Settings + Sensor Picker, DDC/CI, Notification Banner."""
 from __future__ import annotations
 
+import ctypes
 import logging
 import queue
+import sys
 import threading
 import time
 import tkinter as tk
@@ -235,9 +237,19 @@ class UiController:
         def _tile_style(active: bool, accent: str):
             return (accent, accent, APPLE_PRESS, "#FFFFFF") if active else (APPLE_CARD, APPLE_ELEV, APPLE_PRESS, APPLE_SUB)
 
+        def _on_toggle_auto():
+            nxt = not self.state["auto_brightness"]
+            def _do():
+                self.brightness.set_auto_brightness(nxt, manual_pause=False)
+                if nxt:
+                    self.brightness.set_lg32_sync(True)
+                    if self.ambilight.enabled:
+                        self.ambilight.set_sync_brightness(True)
+            threading.Thread(target=_do, daemon=True).start()
+
         auto_tile = make_apple_btn(
             trow, "Auto",
-            lambda: threading.Thread(target=self.brightness.set_auto_brightness, args=(not self.state["auto_brightness"],), daemon=True).start(),
+            _on_toggle_auto,
             padx=6, pady=7, font=(UI_FONT_SEMI, 8),
         )
         auto_tile.pack(side="left", expand=True, fill="x", padx=(0, 3))
@@ -497,10 +509,30 @@ class UiController:
         root.bind("<Escape>", lambda _e: on_close())
         root.bind("<FocusOut>", lambda _e: root.after(120, lambda: on_close() if (self._popup_root and root.focus_displayof() is None) else None))
         root.update_idletasks()
-        pw = max(350, root.winfo_reqwidth())
+        pw = max(356, root.winfo_reqwidth())
         ph = root.winfo_reqheight()
-        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
-        root.geometry(f"{pw}x{ph}+{sw - pw - 16}+{sh - ph - 56}")
+        if sys.platform == "win32":
+            from ctypes import wintypes as wt
+            from desklink.ui.tray import get_tray_hover_x
+
+            wa = wt.RECT()
+            if ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(wa), 0):
+                w_left, w_top, w_right, w_bottom = wa.left, wa.top, wa.right, wa.bottom
+            else:
+                w_left, w_top = 0, 0
+                w_right, w_bottom = root.winfo_screenwidth(), root.winfo_screenheight() - 48
+            hx = get_tray_hover_x()
+            if hx is not None:
+                cx = hx
+            else:
+                pt = wt.POINT()
+                cx = pt.x if ctypes.windll.user32.GetCursorPos(ctypes.byref(pt)) else (w_right - pw // 2)
+            px = max(w_left + 10, min(w_right - pw - 10, cx - pw // 2))
+            py = max(w_top + 10, w_bottom - ph - 10)
+            root.geometry(f"{pw}x{ph}+{px}+{py}")
+        else:
+            sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+            root.geometry(f"{pw}x{ph}+{sw - pw - 16}+{sh - ph - 56}")
         root.after(30, root.focus_force)
 
     # ------------------------------------------------------------------
@@ -945,7 +977,7 @@ class UiController:
         win.after(40, win.focus_force)
 
     # ------------------------------------------------------------------
-    # Advanced DDC/CI Monitor Panel
+    # Full 2-Column Advanced DDC/CI Monitor Panel (1:1 WinLink parity)
     # ------------------------------------------------------------------
     def _show_advanced(self) -> None:
         if self._tk_root is None:
@@ -958,17 +990,106 @@ class UiController:
             except Exception:
                 self._advanced_root = None
 
+        VCP_INPUT_NAMES = {
+            0x01: "VGA 1", 0x02: "VGA 2", 0x03: "DVI 1", 0x04: "DVI 2",
+            0x0F: "DisplayPort 1", 0x10: "DisplayPort 2",
+            0x11: "HDMI 1", 0x12: "HDMI 2", 0x13: "HDMI 3", 0x1B: "USB-C / DP-Alt",
+        }
+        VCP_COLOR_NAMES = {
+            0x01: "sRGB", 0x02: "Native", 0x04: "5000K (Ciepły)", 0x05: "6500K (Std)",
+            0x06: "7500K", 0x07: "8200K", 0x08: "9300K (Zimny)", 0x0B: "User",
+        }
+        VCP_LG_MODES = {
+            0x01: "Custom", 0x06: "Reader", 0x09: "Photo", 0x10: "Cinema",
+            0x11: "Dark Room 1", 0x13: "Game", 0x14: "Dark Room 2",
+            0x28: "FPS 1", 0x29: "FPS 2", 0x32: "RTS", 0x44: "Custom Game", 0x48: "HDR Effect",
+        }
+        VCP_DISP_MODES = {
+            0x00: "Standard", 0x01: "Productivity", 0x02: "Mixed", 0x03: "Movie",
+            0x04: "User", 0x05: "Games", 0x06: "Sports", 0x07: "Professional",
+        }
+        VCP_MUTE_NAMES = {0x01: "Wyciszony", 0x02: "Dźwięk WŁ"}
+
         win = tk.Toplevel(self._tk_root)
         self._advanced_root = win
-        win.title("DeskLink — Opcje zaawansowane monitora (DDC/CI)")
+        win.title(f"DeskLink — Opcje zaawansowane monitora ({self.mqtt_agent.identity['hostname']})")
         win.configure(bg=APPLE_BG)
         win.attributes("-topmost", True)
+        win.resizable(False, False)
 
+        hdr = tk.Frame(win, bg=APPLE_BG)
+        hdr.pack(fill="x", padx=16, pady=(12, 2))
+        tk.Label(hdr, text="🎛 Opcje zaawansowane monitora (DDC/CI)", fg=APPLE_TEXT, bg=APPLE_BG, font=(UI_FONT_SEMI, 12)).pack(side="left")
         status_var = tk.StringVar(master=win, value="Odczytywanie monitora DDC/CI...")
-        tk.Label(win, text="Opcje zaawansowane monitora (DDC/CI)", fg=APPLE_TEXT, bg=APPLE_BG, font=(UI_FONT_SEMI, 12)).pack(anchor="w", padx=16, pady=(12, 2))
         tk.Label(win, textvariable=status_var, fg=APPLE_SUB, bg=APPLE_BG, font=(UI_FONT, 8)).pack(anchor="w", padx=16, pady=(0, 8))
         body = tk.Frame(win, bg=APPLE_BG)
         body.pack(fill="both", expand=True, padx=14, pady=(0, 14))
+
+        vcp_timers: dict[tuple[int, int], str] = {}
+
+        def _sched_vcp(m_idx: int, code: int, val: int) -> None:
+            key = (m_idx, code)
+            if key in vcp_timers:
+                try:
+                    win.after_cancel(vcp_timers[key])
+                except Exception:
+                    pass
+            vcp_timers[key] = win.after(
+                70, lambda m=m_idx, c=code, v=val: threading.Thread(target=self.backend.ddc_set_vcp, args=(m, c, v), daemon=True).start()
+            )
+
+        def _card(parent_col, title: str):
+            c = tk.Frame(parent_col, bg=APPLE_CARD, highlightthickness=1, highlightbackground=APPLE_BORDER)
+            c.pack(fill="x", pady=(0, 10))
+            tk.Label(c, text=title, fg=APPLE_SUB, bg=APPLE_CARD, font=(UI_FONT_SEMI, 8)).pack(anchor="w", padx=12, pady=(8, 4))
+            return c
+
+        def _add_vcp_slider(parent, m_idx: int, code: int, label: str, cur_v: int, max_v: int, accent: str):
+            row = tk.Frame(parent, bg=APPLE_CARD)
+            row.pack(fill="x", padx=12, pady=(3, 7))
+            top = tk.Frame(row, bg=APPLE_CARD)
+            top.pack(fill="x", pady=(0, 3))
+            tk.Label(top, text=label, fg=APPLE_TEXT, bg=APPLE_CARD, font=(UI_FONT, 9)).pack(side="left")
+            pct = max(0, min(100, int(round(cur_v * 100 / max(1, max_v)))))
+            vv = tk.StringVar(master=win, value=f"{pct}%")
+            tk.Label(top, textvariable=vv, fg=APPLE_CYAN, bg=APPLE_CARD, font=(UI_FONT_SEMI, 9)).pack(side="right")
+
+            def _chg(iv):
+                vv.set(f"{iv}%")
+                _sched_vcp(m_idx, code, int(round(iv * max(1, max_v) / 100.0)))
+
+            sld = ApplePillSlider(row, value=pct, accent=accent, bg=APPLE_CARD, height=22, on_change=_chg)
+            sld.pack(fill="x")
+            return sld, vv
+
+        def _add_choices(parent, m_idx: int, code: int, opts: list[int], cur_v, names: dict[int, str], accent: str, cols: int = 2):
+            grid = tk.Frame(parent, bg=APPLE_CARD)
+            grid.pack(fill="x", padx=12, pady=(2, 10))
+            btns: dict[int, tk.Label] = {}
+            cur_box = {"v": cur_v}
+
+            def _refresh():
+                for v, b in btns.items():
+                    if v == cur_box["v"]:
+                        b._set_colors(accent, accent, APPLE_PRESS, "#FFFFFF")
+                    else:
+                        b._set_colors(APPLE_ELEV, APPLE_HOVER, APPLE_PRESS, APPLE_TEXT)
+
+            def _pick(v):
+                cur_box["v"] = v
+                _refresh()
+                threading.Thread(target=self.backend.ddc_set_vcp, args=(m_idx, code, v), daemon=True).start()
+
+            vals = list(opts)
+            if cur_v is not None and cur_v not in vals:
+                vals.insert(0, cur_v)
+            for i, v in enumerate(vals):
+                r, c = divmod(i, cols)
+                b = make_apple_btn(grid, names.get(v, f"0x{v:02X}"), lambda val=v: _pick(val), padx=8, pady=5, font=(UI_FONT_SEMI, 8))
+                b.grid(row=r, column=c, sticky="ew", padx=(0 if c == 0 else 4, 0), pady=(0 if r == 0 else 4, 0))
+                grid.columnconfigure(c, weight=1)
+                btns[v] = b
+            _refresh()
 
         def _render(mons):
             if self._advanced_root is None:
@@ -979,29 +1100,81 @@ class UiController:
                 status_var.set("Nie wykryto monitora z obsługą DDC/CI.")
                 return
             mon = mons[0]
-            status_var.set(f"Monitor: {mon.name} · kodów VCP: {len(mon.vcp_caps)}")
-            card = tk.Frame(body, bg=APPLE_CARD, highlightthickness=1, highlightbackground=APPLE_BORDER)
-            card.pack(fill="x", pady=4)
-            for code, lbl, col in ((0x10, "Jasność (0x10)", APPLE_AMBER), (0x12, "Kontrast (0x12)", APPLE_CYAN), (0x62, "Głośność monitora (0x62)", APPLE_BLUE)):
-                if code in mon.values:
-                    cur, mx = mon.values[code]
-                    pct = max(0, min(100, round(cur * 100 / max(1, mx))))
-                    row = tk.Frame(card, bg=APPLE_CARD)
-                    row.pack(fill="x", padx=12, pady=6)
-                    tk.Label(row, text=lbl, fg=APPLE_TEXT, bg=APPLE_CARD, font=(UI_FONT, 9)).pack(anchor="w")
-                    ApplePillSlider(
-                        row, value=pct, accent=col, bg=APPLE_CARD, height=22,
-                        on_change=lambda iv, c=code, m=mon.index, mxv=mx: threading.Thread(
-                            target=self.backend.ddc_set_vcp, args=(m, c, round(iv * mxv / 100)), daemon=True
-                        ).start(),
-                    ).pack(fill="x")
+            m_idx = mon.index
+            caps = mon.vcp_caps
+            vals = mon.values
+            status_var.set(f"Monitor: {mon.name}  ·  wykryto {len(caps)} kodów VCP")
+
+            col_l = tk.Frame(body, bg=APPLE_BG, width=370)
+            col_r = tk.Frame(body, bg=APPLE_BG, width=390)
+            col_l.pack(side="left", fill="both", expand=True, padx=(0, 6))
+            col_r.pack(side="left", fill="both", expand=True, padx=(6, 0))
+
+            if 0x10 in vals or 0x12 in vals:
+                c_img = _card(col_l, "OBRAZ (JASNOŚĆ I KONTRAST)")
+                if 0x10 in vals:
+                    _add_vcp_slider(c_img, m_idx, 0x10, "Jasność (0x10)", vals[0x10][0], vals[0x10][1], APPLE_AMBER)
+                if 0x12 in vals:
+                    _add_vcp_slider(c_img, m_idx, 0x12, "Kontrast (0x12)", vals[0x12][0], vals[0x12][1], APPLE_CYAN)
+            if 0x60 in caps:
+                c_in = _card(col_l, "ŹRÓDŁO WEJŚCIA WIDEO (0x60)")
+                _add_choices(c_in, m_idx, 0x60, caps[0x60] or [0x0F, 0x11, 0x12], vals[0x60][0] if 0x60 in vals else None, VCP_INPUT_NAMES, APPLE_BLUE, cols=2)
+            if 0x62 in vals or 0x8D in caps:
+                c_aud = _card(col_l, "DŹWIĘK MONITORA (0x62 / 0x8D)")
+                if 0x62 in vals:
+                    _add_vcp_slider(c_aud, m_idx, 0x62, "Głośność monitora", vals[0x62][0], vals[0x62][1], APPLE_BLUE)
+                if 0x8D in caps:
+                    _add_choices(c_aud, m_idx, 0x8D, [0x02, 0x01], vals[0x8D][0] if 0x8D in vals else None, VCP_MUTE_NAMES, APPLE_RED, cols=2)
+            if 0xD6 in caps:
+                c_pwr = _card(col_l, "ZASILANIE MONITORA (0xD6)")
+                make_apple_btn(
+                    c_pwr, "🌙 Uśpij monitor (Standby)",
+                    lambda: threading.Thread(target=self.backend.ddc_set_vcp, args=(m_idx, 0xD6, 0x04), daemon=True).start(),
+                    press_bg=APPLE_AMBER, font=(UI_FONT_SEMI, 9), padx=10, pady=6,
+                ).pack(fill="x", padx=12, pady=(2, 10))
+
+            if 0x14 in caps or any(k in vals for k in (0x16, 0x18, 0x1A)):
+                c_col = _card(col_r, "KOLORY I TEMPERATURA BARWOWA")
+                if 0x14 in caps:
+                    _add_choices(c_col, m_idx, 0x14, caps[0x14] or [0x05, 0x08, 0x0B], vals[0x14][0] if 0x14 in vals else None, VCP_COLOR_NAMES, APPLE_AMBER, cols=3)
+                rgb_s = {}
+                for code, lbl, col in ((0x16, "Red Gain (0x16)", APPLE_RED), (0x18, "Green Gain (0x18)", APPLE_GREEN), (0x1A, "Blue Gain (0x1A)", APPLE_BLUE)):
+                    if code in vals:
+                        rgb_s[code] = _add_vcp_slider(c_col, m_idx, code, lbl, vals[code][0], vals[code][1], col)
+                if len(rgb_s) == 3:
+                    prow = tk.Frame(c_col, bg=APPLE_CARD)
+                    prow.pack(fill="x", padx=12, pady=(0, 10))
+
+                    def _rgb(rv, gv, bv):
+                        for c_k, v_k in ((0x16, rv), (0x18, gv), (0x1A, bv)):
+                            s_w, v_w = rgb_s[c_k]
+                            s_w.set(v_k)
+                            v_w.set(f"{v_k}%")
+                            threading.Thread(target=self.backend.ddc_set_vcp, args=(m_idx, c_k, v_k), daemon=True).start()
+
+                    make_apple_btn(prow, "Normal (50/50/50)", lambda: _rgb(50, 50, 50), padx=8, pady=5, font=(UI_FONT_SEMI, 8)).pack(side="left", expand=True, fill="x", padx=(0, 4))
+                    make_apple_btn(prow, "🌙 Nocny ciepły (50/42/28)", lambda: _rgb(50, 42, 28), padx=8, pady=5, font=(UI_FONT_SEMI, 8)).pack(side="left", expand=True, fill="x", padx=(4, 0))
+
+            if 0x15 in caps and caps[0x15]:
+                c_m = _card(col_r, "TRYB OBRAZU MONITORA (0x15)")
+                _add_choices(c_m, m_idx, 0x15, caps[0x15], vals[0x15][0] if 0x15 in vals else None, VCP_LG_MODES, APPLE_GREEN, cols=3)
+            elif 0xDC in caps and caps[0xDC]:
+                c_m = _card(col_r, "TRYB OBRAZU (0xDC)")
+                _add_choices(c_m, m_idx, 0xDC, caps[0xDC], vals[0xDC][0] if 0xDC in vals else None, VCP_DISP_MODES, APPLE_GREEN, cols=3)
+
+            win.update_idletasks()
+            rw, rh = max(780, win.winfo_reqwidth()), win.winfo_reqheight()
+            sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
+            win.geometry(f"{rw}x{rh}+{max(20, (sw - rw) // 2)}+{max(20, (sh - rh) // 2 - 20)}")
 
         def _load():
-            mons = self.backend.ddc_probe_monitors()
-            if self._advanced_root is not None:
-                win.after(0, lambda: _render(mons))
+            status_var.set("Odczytywanie monitora DDC/CI...")
+            threading.Thread(
+                target=lambda: win.after(0, lambda m=self.backend.ddc_probe_monitors(): _render(m)) if self._advanced_root else None,
+                daemon=True,
+            ).start()
 
-        threading.Thread(target=_load, daemon=True).start()
+        make_apple_btn(hdr, "↻ Odśwież", _load, bg=APPLE_CARD, font=(UI_FONT_SEMI, 8), padx=10, pady=4).pack(side="right")
 
         def on_close():
             self._advanced_root = None
@@ -1012,4 +1185,5 @@ class UiController:
 
         win.protocol("WM_DELETE_WINDOW", on_close)
         win.bind("<Escape>", lambda _e: on_close())
-        win.geometry("460x320")
+        _load()
+        win.focus_force()

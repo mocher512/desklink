@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "desklink"
-version = "1.0.0"
+version = "1.1.0"
 description = "Unified cross-platform (Windows + Linux) Home Assistant MQTT Agent, System Tray Controller, Remote Touchpad, Notifications & HyperHDR Ambilight Manager"
 readme = "README.md"
 requires-python = ">=3.11"
