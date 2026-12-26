@@ -29,13 +29,18 @@ class LinuxInput:
         self._ydotool = shutil.which("ydotool")
         self._xdotool = shutil.which("xdotool")
         self._playerctl = shutil.which("playerctl")
+        self._env = os.environ.copy()
+        uid = os.getuid()
+        sock = f"/run/user/{uid}/.ydotool_socket"
+        if "YDOTOOL_SOCKET" not in self._env and os.path.exists(sock):
+            self._env["YDOTOOL_SOCKET"] = sock
 
     def _use_ydotool(self) -> bool:
         return bool(self._ydotool and (self._is_wayland or not self._xdotool))
 
     def _run(self, cmd: list[str]) -> None:
         try:
-            subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.Popen(cmd, env=self._env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except Exception as ex:
             log.debug("Input cmd failed (%s): %s", cmd[0], ex)
 
