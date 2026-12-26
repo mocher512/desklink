@@ -184,18 +184,24 @@ class UiController:
         win.after(int(max(2, req.duration) * 1000), _close)
 
     # ------------------------------------------------------------------
-    # Control Center Popup
+    # Control Center Popup (toggles closed on second tray click or outside click)
     # ------------------------------------------------------------------
+    def _close_popup(self) -> None:
+        if self._popup_root is not None:
+            w = self._popup_root
+            self._popup_root = None
+            try:
+                w.destroy()
+            except Exception:
+                pass
+
     def _show_popup(self) -> None:
         if self._tk_root is None:
             return
         if self._popup_root is not None:
-            try:
-                self._popup_root.lift()
-                self._popup_root.focus_force()
-                return
-            except Exception:
-                self._popup_root = None
+            # Clicking the tray icon while popup is open closes (toggles) it!
+            self._close_popup()
+            return
 
         root = tk.Toplevel(self._tk_root)
         self._popup_root = root
@@ -214,20 +220,21 @@ class UiController:
         hdr.pack(fill="x", padx=14, pady=(12, 8))
         title_col = tk.Frame(hdr, bg=APPLE_BG)
         title_col.pack(side="left")
-        tk.Label(title_col, text=hostname, fg=APPLE_TEXT, bg=APPLE_BG, font=(UI_FONT_SEMI, 11)).pack(anchor="w")
+        tk.Label(title_col, text=hostname, fg=APPLE_TEXT, bg=APPLE_BG, font=(UI_FONT_SEMI, 12)).pack(anchor="w")
         status_var = tk.StringVar(master=root, value="● Home Assistant" if self.state["mqtt_connected"] else "● Offline")
         status_lbl = tk.Label(
             title_col,
             textvariable=status_var,
             fg=APPLE_GREEN if self.state["mqtt_connected"] else APPLE_RED,
             bg=APPLE_BG,
-            font=(UI_FONT_SEMI, 8),
+            font=(UI_FONT_SEMI, 9),
         )
         status_lbl.pack(anchor="w")
+        make_apple_btn(hdr, "✕", self._close_popup, bg=APPLE_CARD, fg=APPLE_SUB, hover_bg=APPLE_RED, font=(UI_FONT_SEMI, 10), padx=8, pady=4).pack(side="right", padx=(6, 0))
         make_apple_btn(hdr, "⚙", self.open_settings, bg=APPLE_CARD, font=(UI_FONT, 11), padx=9, pady=4).pack(side="right")
         if self.state["has_ext"]:
             make_apple_btn(
-                hdr, "DDC/CI", self.open_advanced, bg=APPLE_CARD, fg=APPLE_CYAN, font=(UI_FONT_SEMI, 8), padx=8, pady=6
+                hdr, "DDC/CI", self.open_advanced, bg=APPLE_CARD, fg=APPLE_CYAN, font=(UI_FONT_SEMI, 9), padx=8, pady=6
             ).pack(side="right", padx=(0, 6))
 
         # Quick Toggle Tiles
@@ -498,16 +505,15 @@ class UiController:
         root.after(700, _refresh)
 
         def on_close():
-            if self._popup_root is not None:
-                self._popup_root = None
-                try:
-                    root.destroy()
-                except Exception:
-                    pass
+            self._close_popup()
+
+        def _on_focus_out(_e=None):
+            root.after(140, lambda: on_close() if (self._popup_root is root and root.focus_displayof() is None) else None)
 
         root.protocol("WM_DELETE_WINDOW", on_close)
         root.bind("<Escape>", lambda _e: on_close())
-        root.bind("<FocusOut>", lambda _e: root.after(120, lambda: on_close() if (self._popup_root and root.focus_displayof() is None) else None))
+        root.bind("<FocusOut>", _on_focus_out)
+        root.bind("<Deactivate>", lambda _e: on_close())
         root.update_idletasks()
         pw = max(356, root.winfo_reqwidth())
         ph = root.winfo_reqheight()
@@ -558,18 +564,31 @@ class UiController:
         win.attributes("-topmost", True)
         win.resizable(True, True)
 
+        f_body = 10 if sys.platform != "win32" else 9
+        f_tab = 10
         style = ttk.Style(win)
         style.theme_use("clam")
         style.configure("DL.TNotebook", background=APPLE_BG, borderwidth=0)
-        style.configure("DL.TNotebook.Tab", background=APPLE_CARD, foreground=APPLE_SUB, padding=[12, 7], font=(UI_FONT_SEMI, 9), borderwidth=0)
-        style.map("DL.TNotebook.Tab", background=[("selected", APPLE_ELEV)], foreground=[("selected", APPLE_TEXT)])
-        style.configure("DL.TCheckbutton", background=APPLE_BG, foreground=APPLE_TEXT, font=(UI_FONT, 9))
+        style.configure(
+            "DL.TNotebook.Tab",
+            background=APPLE_CARD,
+            foreground="#C8C8CE",
+            padding=[16, 9],
+            font=(UI_FONT_SEMI, f_tab, "bold"),
+            borderwidth=0,
+        )
+        style.map(
+            "DL.TNotebook.Tab",
+            background=[("selected", APPLE_BLUE), ("active", APPLE_ELEV)],
+            foreground=[("selected", "#FFFFFF"), ("active", "#FFFFFF")],
+        )
+        style.configure("DL.TCheckbutton", background=APPLE_BG, foreground=APPLE_TEXT, font=(UI_FONT, f_body))
         style.map("DL.TCheckbutton", background=[("active", APPLE_BG)], indicatorcolor=[("selected", APPLE_GREEN), ("!selected", APPLE_ELEV)])
 
-        tk.Label(win, text="Ustawienia DeskLink", fg=APPLE_TEXT, bg=APPLE_BG, font=(UI_FONT_SEMI, 13)).pack(anchor="w", padx=16, pady=(12, 4))
+        tk.Label(win, text="Ustawienia DeskLink", fg=APPLE_TEXT, bg=APPLE_BG, font=(UI_FONT_SEMI, 14, "bold")).pack(anchor="w", padx=16, pady=(12, 6))
         brow = tk.Frame(win, bg=APPLE_BG)
-        brow.pack(side="bottom", fill="x", padx=14, pady=(4, 12))
-        status_lbl = tk.Label(win, text="", fg=APPLE_GREEN, bg=APPLE_BG, font=(UI_FONT, 8))
+        brow.pack(side="bottom", fill="x", padx=14, pady=(6, 12))
+        status_lbl = tk.Label(win, text="", fg=APPLE_GREEN, bg=APPLE_BG, font=(UI_FONT_SEMI, f_body))
         status_lbl.pack(side="bottom", anchor="w", padx=16)
 
         nb = ttk.Notebook(win, style="DL.TNotebook")
@@ -690,15 +709,15 @@ class UiController:
                 selectcolor=APPLE_ELEV,
                 activebackground=APPLE_CARD,
                 activeforeground=APPLE_TEXT,
-                font=(UI_FONT, 9),
+                font=(UI_FONT, f_body),
                 width=22,
                 anchor="w",
             )
             cb.pack(side="left")
             src_txt = "Sprzętowy (LHM/sysfs)" if spec.requires_hardware_backend else "Lekki (OS)"
             src_col = APPLE_AMBER if spec.requires_hardware_backend else APPLE_GREEN
-            tk.Label(row, text=src_txt, fg=src_col, bg=APPLE_CARD, font=(UI_FONT, 8), width=20, anchor="w").pack(side="left")
-            vlbl = tk.Label(row, text="— (kliknij Sprawdź)", fg=APPLE_SUB, bg=APPLE_CARD, font=(MONO_FONT, 8), anchor="w")
+            tk.Label(row, text=src_txt, fg=src_col, bg=APPLE_CARD, font=(UI_FONT, f_body - 1), width=20, anchor="w").pack(side="left")
+            vlbl = tk.Label(row, text="— (kliknij Sprawdź)", fg=APPLE_SUB, bg=APPLE_CARD, font=(MONO_FONT, f_body - 1), anchor="w")
             vlbl.pack(side="left", fill="x", expand=True)
             sensor_val_labels[spec.id] = vlbl
 
@@ -984,7 +1003,7 @@ class UiController:
 
         win.protocol("WM_DELETE_WINDOW", on_close)
         win.bind("<Escape>", lambda _e: on_close())
-        win.geometry("620x520")
+        win.geometry("700x580")
         win.after(40, win.focus_force)
 
     # ------------------------------------------------------------------
