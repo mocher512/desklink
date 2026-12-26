@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 import json
 import logging
+import os
 import random
 import re
 import shutil
@@ -240,11 +241,17 @@ def find_hyperhdr_binary() -> Optional[Path]:
     candidates = [
         vendor_dir / exe_name,
         vendor_dir / "bin" / exe_name,
+        vendor_dir / "usr" / "bin" / exe_name,
         get_app_dir() / "vendor" / "hyperhdr" / exe_name,
+        get_app_dir() / "vendor" / "hyperhdr" / "usr" / "bin" / exe_name,
     ]
     for c in candidates:
         if c.is_file():
             return c
+    if vendor_dir.exists():
+        for p in vendor_dir.rglob(exe_name):
+            if p.is_file():
+                return p
     found = shutil.which("hyperhdr")
     return Path(found) if found else None
 
@@ -361,6 +368,7 @@ class HyperHDRManager:
         self._available_effects: list[str] = []
         self._rpc_ok: bool = False
         self._last_error: str = ""
+        self._crash_count: int = 0
         self.state["ambilight_sync_brightness"] = bool(cfg.get("ambilight_sync_brightness", True))
         self.state["ambilight_mode"] = str(cfg.get("ambilight_mode") or "Ekran (Ambilight)")
 
@@ -446,10 +454,32 @@ class HyperHDRManager:
             data_dir = get_app_dir() / "hyperhdr_data"
             data_dir.mkdir(parents=True, exist_ok=True)
             cmd = [str(binary), "--userdata", str(data_dir)]
+            env = os.environ.copy()
+            if sys.platform != "win32":
+                # Clean PyInstaller's LD_LIBRARY_PATH and point to HyperHDR's bundled shared libs!
+                lib_dirs = []
+                vendor_root = get_vendor_dir() / "hyperhdr"
+                for cand in (
+                    vendor_root / "lib",
+                    vendor_root / "usr" / "lib",
+                    vendor_root / "usr" / "lib" / "hyperhdr",
+                    vendor_root / "usr" / "lib64",
+                    vendor_root / "share" / "hyperhdr" / "lib",
+                    binary.parent.parent / "lib",
+                    binary.parent.parent / "lib" / "hyperhdr",
+                    binary.parent,
+                ):
+                    if cand.is_dir() and str(cand) not in lib_dirs:
+                        lib_dirs.append(str(cand))
+                orig_ld = env.get("LD_LIBRARY_PATH_ORIG", "")
+                if orig_ld:
+                    lib_dirs.append(orig_ld)
+                env["LD_LIBRARY_PATH"] = ":".join(lib_dirs)
             kwargs: dict[str, Any] = {
                 "cwd": str(binary.parent),
+                "env": env,
                 "stdout": subprocess.DEVNULL,
-                "stderr": subprocess.DEVNULL,
+                "stderr": subprocess.PIPE,
             }
             if sys.platform == "win32":
                 kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
@@ -459,6 +489,7 @@ class HyperHDRManager:
                 log.info("Started HyperHDR sidecar (pid=%s, port=%s)", self._proc.pid, self.port)
                 return True
             except Exception as ex:
+                self._last_error = str(ex)
                 log.error("Failed to start HyperHDR: %s", ex)
                 self.state["ambilight_running"] = False
                 return False
@@ -498,11 +529,29 @@ class HyperHDRManager:
         while not self._stop_event.is_set():
             if self.enabled:
                 with self._lock:
-                    dead = self._proc is None or self._proc.poll() is not None
+                    proc = self._proc
+                    dead = proc is None or proc.poll() is not None
                 if dead:
-                    log.warning("HyperHDR sidecar stopped unexpectedly — restarting")
-                    self._spawn_process()
+                    if proc is not None and proc.stderr is not None:
+                        try:
+                            err_txt = proc.stderr.read().decode("utf-8", errors="ignore").strip()
+                            if err_txt:
+                                self._last_error = err_txt.splitlines()[-1][:160]
+                                log.error("HyperHDR exited: %s", self._last_error)
+                        except Exception:
+                            pass
+                    self._crash_count += 1
+                    self.state["ambilight_running"] = False
+                    self._rpc_ok = False
+                    if self._crash_count <= 3:
+                        log.warning("HyperHDR sidecar stopped unexpectedly (%d/3) — restarting", self._crash_count)
+                        self._spawn_process()
+                    else:
+                        log.error("HyperHDR crashed 3 times — pausing auto-restart (%s)", self._last_error)
+                        self._stop_event.wait(30.0)
+                        continue
                 else:
+                    self._crash_count = 0
                     self.poll_status()
             self._stop_event.wait(5.0)
 

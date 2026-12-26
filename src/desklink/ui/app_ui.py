@@ -612,10 +612,32 @@ class UiController:
                         on_close()
             root.after(150, _check)
 
+        leave_timer = {"id": None}
+
+        def _cancel_leave(_e=None):
+            if leave_timer["id"] is not None:
+                try:
+                    root.after_cancel(leave_timer["id"])
+                except Exception:
+                    pass
+                leave_timer["id"] = None
+
+        def _schedule_leave(_e=None):
+            # On Linux/Wayland overrideredirect windows don't receive FocusOut on outside clicks,
+            # so auto-hide politely after cursor leaves the popup for 1.1s (cancelled if cursor returns).
+            if sys.platform == "win32":
+                return
+            if self._settings_root is not None or self._advanced_root is not None:
+                return
+            _cancel_leave()
+            leave_timer["id"] = root.after(1100, on_close)
+
         root.protocol("WM_DELETE_WINDOW", on_close)
         root.bind("<Escape>", lambda _e: on_close())
         root.bind("<FocusOut>", _on_focus_out)
         root.bind("<Deactivate>", lambda _e: _on_focus_out())
+        root.bind("<Enter>", _cancel_leave)
+        root.bind("<Leave>", _schedule_leave)
         root.update_idletasks()
         pw = max(356, root.winfo_reqwidth())
         ph = root.winfo_reqheight()

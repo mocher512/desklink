@@ -74,7 +74,7 @@ def main(argv: list[str] | None = None) -> int:
 
     state = AppState()
     state["auto_brightness"] = bool(cfg.get("auto_brightness", False))
-    state["lg32_sync"] = True
+    state["lg32_sync"] = bool(cfg.get("ambient_ha_sync", False))
 
     # Lazy-configure hardware sensors ONLY if user enabled at least one hardware sensor
     enabled_sensors = cfg.get("enabled_sensors", {})

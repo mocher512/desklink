@@ -73,22 +73,27 @@ def fetch_hyperhdr(platform_name: str) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     if platform_name == "windows":
-        asset = next(
-            (a for a in assets if a["name"].lower().endswith(".zip") and ("windows" in a["name"].lower() or "win64" in a["name"].lower()) and "x86_64" in a["name"].lower()),
-            None,
-        ) or next(
-            (a for a in assets if a["name"].lower().endswith(".zip") and ("windows" in a["name"].lower() or "win" in a["name"].lower())),
-            None,
+        asset = (
+            next((a for a in assets if a["name"].lower().endswith(".zip") and ("windows" in a["name"].lower() or "win64" in a["name"].lower())), None)
+            or next((a for a in assets if a["name"].lower().endswith(".exe") and "windows" in a["name"].lower() and "amd64" in a["name"].lower()), None)
         )
         if not asset:
-            print("WARNING: HyperHDR Windows zip asset not found — skipping HyperHDR bundle")
+            print("WARNING: HyperHDR Windows asset not found — skipping HyperHDR bundle")
             return
         with tempfile.TemporaryDirectory() as td:
-            zpath = Path(td) / asset["name"]
-            _download(asset["browser_download_url"], zpath)
+            apath = Path(td) / asset["name"]
+            _download(asset["browser_download_url"], apath)
             extract_dir = Path(td) / "ext"
-            with zipfile.ZipFile(zpath) as zf:
-                zf.extractall(extract_dir)
+            extract_dir.mkdir(parents=True, exist_ok=True)
+            if apath.suffix.lower() == ".zip":
+                with zipfile.ZipFile(apath) as zf:
+                    zf.extractall(extract_dir)
+            else:
+                # Extract NSIS/Inno Windows installer using 7z (pre-installed on GitHub windows-latest)
+                import subprocess
+
+                seven_z = shutil.which("7z") or r"C:\Program Files\7-Zip\7z.exe"
+                subprocess.run([seven_z, "x", "-y", f"-o{extract_dir}", str(apath)], check=False)
             exe = next(extract_dir.rglob("hyperhdr.exe"), None)
             if exe is None:
                 print("WARNING: hyperhdr.exe not found inside archive")
@@ -113,11 +118,14 @@ def fetch_hyperhdr(platform_name: str) -> None:
             if exe is None:
                 print("WARNING: hyperhdr binary not found inside archive")
                 return
-            shutil.copytree(exe.parent, out_dir, dirs_exist_ok=True)
-            target_bin = out_dir / "hyperhdr"
-            if target_bin.exists():
-                target_bin.chmod(target_bin.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-            print(f"  Bundled HyperHDR Linux -> {out_dir}")
+            # Copy the FULL extracted root (bin + lib + share!) so shared libs like libutils-image.so are preserved!
+            top_entries = list(extract_dir.iterdir())
+            src_root = top_entries[0] if (len(top_entries) == 1 and top_entries[0].is_dir()) else extract_dir
+            shutil.copytree(src_root, out_dir, dirs_exist_ok=True)
+            for p in out_dir.rglob("hyperhdr"):
+                if p.is_file():
+                    p.chmod(p.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+            print(f"  Bundled full HyperHDR Linux tree -> {out_dir}")
 
 
 def main() -> int:
