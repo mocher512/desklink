@@ -207,7 +207,14 @@ class UiController:
         self._popup_root = root
         hostname = self.mqtt_agent.identity["hostname"]
         root.title(f"DeskLink — {hostname}")
-        root.overrideredirect(True)
+        if sys.platform == "win32":
+            root.overrideredirect(True)
+        else:
+            # Managed borderless popup on Linux/Wayland so KWin/GNOME sends real <FocusOut> on outside click!
+            try:
+                root.wm_attributes("-type", "popup_menu")
+            except Exception:
+                root.overrideredirect(True)
         root.configure(bg=APPLE_BG)
         root.attributes("-topmost", True)
         root.resizable(False, False)
@@ -456,19 +463,44 @@ class UiController:
         ram_var = tk.StringVar(master=root, value=f"RAM {self.state['ram']:.0f}%")
         gpu_var = tk.StringVar(master=root, value=f"GPU {self.state['gpu']:.0f}%")
         mrow = tk.Frame(foot, bg=APPLE_CARD)
-        mrow.pack(fill="x", padx=10, pady=(2, 6))
-        tk.Label(mrow, textvariable=cpu_var, fg=APPLE_BLUE, bg=APPLE_CARD, font=(UI_FONT_SEMI, 8)).pack(side="left", expand=True)
-        tk.Label(mrow, textvariable=ram_var, fg=APPLE_CYAN, bg=APPLE_CARD, font=(UI_FONT_SEMI, 8)).pack(side="left", expand=True)
-        tk.Label(mrow, textvariable=gpu_var, fg=APPLE_GREEN, bg=APPLE_CARD, font=(UI_FONT_SEMI, 8)).pack(side="left", expand=True)
+        mrow.pack(fill="x", padx=10, pady=(2, 4))
+        tk.Label(mrow, textvariable=cpu_var, fg=APPLE_BLUE, bg=APPLE_CARD, font=(UI_FONT_SEMI, 9)).pack(side="left", expand=True)
+        tk.Label(mrow, textvariable=ram_var, fg=APPLE_CYAN, bg=APPLE_CARD, font=(UI_FONT_SEMI, 9)).pack(side="left", expand=True)
+        tk.Label(mrow, textvariable=gpu_var, fg=APPLE_GREEN, bg=APPLE_CARD, font=(UI_FONT_SEMI, 9)).pack(side="left", expand=True)
+
+        def _format_hw_line() -> str:
+            parts = []
+            if self.state.get("cpu_temp") is not None:
+                parts.append(f"CPU {self.state['cpu_temp']:.0f}°C")
+            if self.state.get("gpu_temp") is not None:
+                parts.append(f"GPU {self.state['gpu_temp']:.0f}°C")
+            if self.state.get("disk_temp") is not None:
+                parts.append(f"SSD {self.state['disk_temp']:.0f}°C")
+            if self.state.get("power_w") is not None:
+                parts.append(f"{self.state['power_w']:.1f}W")
+            elif self.state.get("cpu_power") is not None:
+                parts.append(f"{self.state['cpu_power']:.1f}W")
+            if self.state.get("fan_rpm") is not None:
+                parts.append(f"{int(self.state['fan_rpm'])} RPM")
+            if self.state.get("gpu_vram") is not None:
+                parts.append(f"VRAM {self.state['gpu_vram']:.0f}%")
+            return "  ·  ".join(parts)
+
+        hw_var = tk.StringVar(master=root, value=_format_hw_line())
+        hw_lbl = tk.Label(foot, textvariable=hw_var, fg=APPLE_AMBER, bg=APPLE_CARD, font=(UI_FONT_SEMI, 8))
+        if hw_var.get():
+            hw_lbl.pack(fill="x", padx=10, pady=(0, 6))
 
         arow = tk.Frame(foot, bg=APPLE_CARD)
-        arow.pack(fill="x", padx=10, pady=(0, 10))
-        for idx_a, (txt, cmd, col) in enumerate([
+        arow.pack(fill="x", padx=10, pady=(2, 10))
+        pwr_btns = [
             ("Wygaś", "screen_off", APPLE_HOVER),
             ("Blokuj", "lock", APPLE_HOVER),
             ("Uśpij", "sleep", APPLE_AMBER),
-            ("Hibernuj", "hibernate", APPLE_RED),
-        ]):
+        ]
+        if self.backend.can_hibernate():
+            pwr_btns.append(("Hibernuj", "hibernate", APPLE_RED))
+        for idx_a, (txt, cmd, col) in enumerate(pwr_btns):
             make_apple_btn(
                 arow, txt,
                 lambda c=cmd: threading.Thread(target=self.mqtt_agent._handle_command, args=(c, "PRESS"), daemon=True).start(),
@@ -482,6 +514,11 @@ class UiController:
                 cpu_var.set(f"CPU {self.state['cpu']:.0f}%")
                 ram_var.set(f"RAM {self.state['ram']:.0f}%")
                 gpu_var.set(f"GPU {self.state['gpu']:.0f}%")
+                hw_txt = _format_hw_line()
+                if hw_txt:
+                    hw_var.set(hw_txt)
+                    if not hw_lbl.winfo_ismapped():
+                        hw_lbl.pack(fill="x", padx=10, pady=(0, 6), before=arow)
                 status_var.set("● Home Assistant" if self.state["mqtt_connected"] else "● Offline")
                 status_lbl.config(fg=APPLE_GREEN if self.state["mqtt_connected"] else APPLE_RED)
                 _sync_tiles()
@@ -508,12 +545,19 @@ class UiController:
             self._close_popup()
 
         def _on_focus_out(_e=None):
-            root.after(140, lambda: on_close() if (self._popup_root is root and root.focus_displayof() is None) else None)
+            def _check():
+                if self._popup_root is root and self._settings_root is None and self._advanced_root is None:
+                    try:
+                        if root.focus_displayof() is None:
+                            on_close()
+                    except Exception:
+                        on_close()
+            root.after(150, _check)
 
         root.protocol("WM_DELETE_WINDOW", on_close)
         root.bind("<Escape>", lambda _e: on_close())
         root.bind("<FocusOut>", _on_focus_out)
-        root.bind("<Deactivate>", lambda _e: on_close())
+        root.bind("<Deactivate>", lambda _e: _on_focus_out())
         root.update_idletasks()
         pw = max(356, root.winfo_reqwidth())
         ph = root.winfo_reqheight()

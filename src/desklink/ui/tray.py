@@ -358,10 +358,27 @@ class TrayController:
                 from desklink.ui.linux_sni import LinuxStatusNotifierTray
 
                 img, tip = self._build_icon_and_tip()
+                click_state: dict = {"last_ts": 0.0, "timer": None}
+
+                def _on_linux_activate():
+                    now = time.monotonic()
+                    if (now - click_state["last_ts"]) < 0.35:
+                        if click_state["timer"] is not None:
+                            click_state["timer"].cancel()
+                            click_state["timer"] = None
+                        click_state["last_ts"] = 0.0
+                        self._toggle_auto_and_ambient()
+                    else:
+                        click_state["last_ts"] = now
+                        t = threading.Timer(0.32, self._on_open_popup)
+                        t.daemon = True
+                        click_state["timer"] = t
+                        t.start()
+
                 self._sni = LinuxStatusNotifierTray(
                     title=tip,
                     initial_image=img,
-                    on_activate=self._on_open_popup,
+                    on_activate=_on_linux_activate,
                     on_secondary_activate=self._toggle_auto_and_ambient,
                     on_scroll=self._handle_linux_scroll,
                     on_context_menu=lambda _x, _y: self._on_open_settings(),

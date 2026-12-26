@@ -165,6 +165,9 @@ class PlatformBackend:
     def suspend(self, hibernate: bool = False) -> None:
         pass
 
+    def can_hibernate(self) -> bool:
+        return True
+
     def restart_os(self) -> None:
         pass
 

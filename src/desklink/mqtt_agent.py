@@ -288,11 +288,14 @@ class MqttAgent:
             ("screen_off", "Wygaś ekrany", "mdi:monitor-off"),
             ("lock", "Zablokuj ekran", "mdi:lock"),
             ("sleep", "Uśpij", "mdi:power-sleep"),
-            ("hibernate", "Hibernuj", "mdi:snowflake"),
             ("restart", "Restart", "mdi:restart"),
             ("shutdown", "Wyłącz", "mdi:power"),
         ]:
             disc("button", bid, {"name": bname, "icon": bicon, "command_topic": f"{pfx}/cmd/{bid}", "payload_press": "PRESS"})
+        if self.backend.can_hibernate():
+            disc("button", "hibernate", {"name": "Hibernuj", "icon": "mdi:snowflake", "command_topic": f"{pfx}/cmd/hibernate", "payload_press": "PRESS"})
+        else:
+            remove_disc("button", "hibernate")
 
         disc("binary_sensor", "status", {
             "name": "Online", "device_class": "connectivity",

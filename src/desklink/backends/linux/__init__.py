@@ -293,6 +293,22 @@ class LinuxBackend(PlatformBackend):
         cmd = ["systemctl", "hibernate" if hibernate else "suspend"]
         subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
+    def can_hibernate(self) -> bool:
+        busctl = shutil.which("busctl")
+        if busctl:
+            try:
+                r = subprocess.run(
+                    [busctl, "call", "org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "CanHibernate"],
+                    capture_output=True, text=True, timeout=2, check=False,
+                )
+                if '"yes"' in r.stdout.lower():
+                    return True
+                if r.returncode == 0:
+                    return False
+            except Exception:
+                pass
+        return False
+
     def restart_os(self) -> None:
         subprocess.Popen(["systemctl", "reboot"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
