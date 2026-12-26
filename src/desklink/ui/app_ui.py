@@ -86,8 +86,8 @@ class UiController:
     def open_popup(self) -> None:
         self._queue.put(("popup", None))
 
-    def open_settings(self) -> None:
-        self._queue.put(("settings", None))
+    def open_settings(self, tab_index: int = 0) -> None:
+        self._queue.put(("settings", int(tab_index)))
 
     def open_advanced(self) -> None:
         self._queue.put(("advanced", None))
@@ -116,7 +116,7 @@ class UiController:
                     if action == "popup":
                         self._show_popup()
                     elif action == "settings":
-                        self._show_settings()
+                        self._show_settings(initial_tab=int(payload or 0))
                     elif action == "advanced":
                         self._show_advanced()
                     elif action == "banner" and isinstance(payload, NotificationRequest):
@@ -207,14 +207,8 @@ class UiController:
         self._popup_root = root
         hostname = self.mqtt_agent.identity["hostname"]
         root.title(f"DeskLink — {hostname}")
-        if sys.platform == "win32":
-            root.overrideredirect(True)
-        else:
-            # Managed borderless popup on Linux/Wayland so KWin/GNOME sends real <FocusOut> on outside click!
-            try:
-                root.wm_attributes("-type", "popup_menu")
-            except Exception:
-                root.overrideredirect(True)
+        # Always use overrideredirect(True) so popup reliably anchors in bottom-right corner on both Windows and Linux Wayland
+        root.overrideredirect(True)
         root.configure(bg=APPLE_BG)
         root.attributes("-topmost", True)
         root.resizable(False, False)
@@ -282,6 +276,28 @@ class UiController:
         )
         awake_tile.pack(side="left", expand=True, fill="x", padx=(3, 0))
 
+        # Smart Ambilight status tile (unconfigured -> dimmed clickable to Settings, error -> warning !, ok -> toggle)
+        ambi_status_row = tk.Frame(outer, bg=APPLE_BG)
+        ambi_status_row.pack(fill="x", padx=14, pady=(0, 8))
+
+        def _on_ambi_status_click():
+            st, _msg = self.ambilight.health_status()
+            if st == "ok":
+                threading.Thread(
+                    target=self.ambilight.set_enabled_state,
+                    args=(not self.state["ambilight_on"],),
+                    daemon=True,
+                ).start()
+            else:
+                self._close_popup()
+                self.open_settings(tab_index=3)
+
+        ambi_top_tile = make_apple_btn(
+            ambi_status_row, "🌈 Ambilight", _on_ambi_status_click,
+            padx=8, pady=6, font=(UI_FONT_SEMI, 8),
+        )
+        ambi_top_tile.pack(fill="x")
+
         ambi_tile = None
         ambi_sync_tile = None
         s_ambi_bri = None
@@ -295,6 +311,22 @@ class UiController:
             sync_tile.config(text="💡 Ambient · WŁ" if self.state["lg32_sync"] else "💡 Ambient")
             awake_tile._set_colors(*_tile_style(self.state["keep_awake"], APPLE_BLUE))
             awake_tile.config(text="☕ Nie usypiaj · WŁ" if self.state["keep_awake"] else "☕ Nie usypiaj")
+
+            a_st, _a_msg = self.ambilight.health_status()
+            if a_st == "unconfigured":
+                ambi_top_tile._set_colors("#1B1B1E", APPLE_ELEV, APPLE_PRESS, "#6E6E73")
+                ambi_top_tile.config(text="🌈 Ambilight · Nie skonfigurowany (kliknij aby ustawić)")
+            elif a_st == "error":
+                ambi_top_tile._set_colors("#3A1F1E", "#4A2726", APPLE_PRESS, APPLE_AMBER)
+                ambi_top_tile.config(text="⚠ Ambilight · Błąd połączenia HyperHDR (kliknij aby sprawdzić)")
+            else:
+                if self.state["ambilight_on"]:
+                    ambi_top_tile._set_colors(APPLE_PURPLE, APPLE_PURPLE, APPLE_PRESS, "#FFFFFF")
+                    ambi_top_tile.config(text="🌈 Ambilight · WŁ")
+                else:
+                    ambi_top_tile._set_colors(APPLE_CARD, APPLE_ELEV, APPLE_PRESS, APPLE_SUB)
+                    ambi_top_tile.config(text="🌈 Ambilight · WYŁ")
+
             if ambi_tile is not None:
                 ambi_tile._set_colors(*_tile_style(self.state["ambilight_on"], APPLE_PURPLE))
                 ambi_tile.config(text="🌈 LED · WŁ" if self.state["ambilight_on"] else "🌈 LED · WYŁ")
@@ -457,68 +489,94 @@ class UiController:
                 side="left", expand=(idx_m == 1), fill="x", padx=(0 if idx_m == 0 else 4, 0)
             )
 
-        # Telemetry + Power Footer
+        # Telemetry Icon Chips + Power Footer
         foot = make_card("SYSTEM I ZASILANIE")
-        cpu_var = tk.StringVar(master=root, value=f"CPU {self.state['cpu']:.0f}%")
-        ram_var = tk.StringVar(master=root, value=f"RAM {self.state['ram']:.0f}%")
-        gpu_var = tk.StringVar(master=root, value=f"GPU {self.state['gpu']:.0f}%")
-        mrow = tk.Frame(foot, bg=APPLE_CARD)
-        mrow.pack(fill="x", padx=10, pady=(2, 4))
-        tk.Label(mrow, textvariable=cpu_var, fg=APPLE_BLUE, bg=APPLE_CARD, font=(UI_FONT_SEMI, 9)).pack(side="left", expand=True)
-        tk.Label(mrow, textvariable=ram_var, fg=APPLE_CYAN, bg=APPLE_CARD, font=(UI_FONT_SEMI, 9)).pack(side="left", expand=True)
-        tk.Label(mrow, textvariable=gpu_var, fg=APPLE_GREEN, bg=APPLE_CARD, font=(UI_FONT_SEMI, 9)).pack(side="left", expand=True)
+        chip_grid = tk.Frame(foot, bg=APPLE_CARD)
+        chip_grid.pack(fill="x", padx=10, pady=(2, 6))
 
-        def _format_hw_line() -> str:
-            parts = []
-            if self.state.get("cpu_temp") is not None:
-                parts.append(f"CPU {self.state['cpu_temp']:.0f}°C")
-            if self.state.get("gpu_temp") is not None:
-                parts.append(f"GPU {self.state['gpu_temp']:.0f}°C")
-            if self.state.get("disk_temp") is not None:
-                parts.append(f"SSD {self.state['disk_temp']:.0f}°C")
-            if self.state.get("power_w") is not None:
-                parts.append(f"{self.state['power_w']:.1f}W")
-            elif self.state.get("cpu_power") is not None:
-                parts.append(f"{self.state['cpu_power']:.1f}W")
-            if self.state.get("fan_rpm") is not None:
-                parts.append(f"{int(self.state['fan_rpm'])} RPM")
-            if self.state.get("gpu_vram") is not None:
-                parts.append(f"VRAM {self.state['gpu_vram']:.0f}%")
-            return "  ·  ".join(parts)
+        def _make_chip(parent, col_fg):
+            var = tk.StringVar(master=root, value="")
+            lbl = tk.Label(
+                parent, textvariable=var, fg=col_fg, bg=APPLE_ELEV,
+                font=(UI_FONT_SEMI, 8), padx=7, pady=4,
+            )
+            return var, lbl
 
-        hw_var = tk.StringVar(master=root, value=_format_hw_line())
-        hw_lbl = tk.Label(foot, textvariable=hw_var, fg=APPLE_AMBER, bg=APPLE_CARD, font=(UI_FONT_SEMI, 8))
-        if hw_var.get():
-            hw_lbl.pack(fill="x", padx=10, pady=(0, 6))
+        c_cpu_v, c_cpu_l = _make_chip(chip_grid, APPLE_BLUE)
+        c_ram_v, c_ram_l = _make_chip(chip_grid, APPLE_CYAN)
+        c_gpu_v, c_gpu_l = _make_chip(chip_grid, APPLE_GREEN)
+        c_ssd_v, c_ssd_l = _make_chip(chip_grid, APPLE_AMBER)
+        c_pwr_v, c_pwr_l = _make_chip(chip_grid, "#FFD60A")
+        c_fan_v, c_fan_l = _make_chip(chip_grid, APPLE_PURPLE)
+
+        def _update_chips():
+            cpu_t = self.state.get("cpu_temp")
+            gpu_t = self.state.get("gpu_temp")
+            ssd_t = self.state.get("disk_temp")
+            pwr_w = self.state.get("power_w") if self.state.get("power_w") is not None else self.state.get("cpu_power")
+            fan = self.state.get("fan_rpm")
+            vram = self.state.get("gpu_vram")
+
+            c_cpu_v.set(f"⚙ {self.state['cpu']:.0f}% · {cpu_t:.0f}°C" if cpu_t is not None else f"⚙ CPU {self.state['cpu']:.0f}%")
+            c_ram_v.set(f"▦ RAM {self.state['ram']:.0f}%")
+            if gpu_t is not None:
+                c_gpu_v.set(f"▣ {self.state['gpu']:.0f}% · {gpu_t:.0f}°C")
+            elif vram is not None:
+                c_gpu_v.set(f"▣ {self.state['gpu']:.0f}% · V{vram:.0f}%")
+            else:
+                c_gpu_v.set(f"▣ GPU {self.state['gpu']:.0f}%")
+
+            active_chips = [(c_cpu_l, True), (c_ram_l, True), (c_gpu_l, True)]
+            if ssd_t is not None:
+                c_ssd_v.set(f"⛁ SSD {ssd_t:.0f}°C")
+                active_chips.append((c_ssd_l, True))
+            else:
+                c_ssd_l.grid_forget()
+            if pwr_w is not None:
+                c_pwr_v.set(f"⚡ {pwr_w:.1f} W")
+                active_chips.append((c_pwr_l, True))
+            else:
+                c_pwr_l.grid_forget()
+            if fan is not None:
+                c_fan_v.set(f"✦ {int(fan)} RPM")
+                active_chips.append((c_fan_l, True))
+            else:
+                c_fan_l.grid_forget()
+
+            for idx_c, (lbl, _) in enumerate(active_chips):
+                r, c = divmod(idx_c, 3)
+                lbl.grid(row=r, column=c, sticky="ew", padx=(0 if c == 0 else 4, 0), pady=(0 if r == 0 else 4, 0))
+                chip_grid.columnconfigure(c, weight=1)
+
+        _update_chips()
 
         arow = tk.Frame(foot, bg=APPLE_CARD)
         arow.pack(fill="x", padx=10, pady=(2, 10))
-        pwr_btns = [
-            ("Wygaś", "screen_off", APPLE_HOVER),
-            ("Blokuj", "lock", APPLE_HOVER),
-            ("Uśpij", "sleep", APPLE_AMBER),
-        ]
-        if self.backend.can_hibernate():
-            pwr_btns.append(("Hibernuj", "hibernate", APPLE_RED))
-        for idx_a, (txt, cmd, col) in enumerate(pwr_btns):
-            make_apple_btn(
-                arow, txt,
-                lambda c=cmd: threading.Thread(target=self.mqtt_agent._handle_command, args=(c, "PRESS"), daemon=True).start(),
-                press_bg=col, font=(UI_FONT_SEMI, 8), padx=6, pady=5,
-            ).pack(side="left", expand=True, fill="x", padx=(0 if idx_a == 0 else 4, 0))
+        can_hib = self.backend.can_hibernate()
+        for idx_a, (txt, cmd, col, enabled_btn) in enumerate([
+            ("Wygaś", "screen_off", APPLE_HOVER, True),
+            ("Blokuj", "lock", APPLE_HOVER, True),
+            ("Uśpij", "sleep", APPLE_AMBER, True),
+            ("Hibernuj", "hibernate", APPLE_RED, can_hib),
+        ]):
+            if enabled_btn:
+                make_apple_btn(
+                    arow, txt,
+                    lambda c=cmd: threading.Thread(target=self.mqtt_agent._handle_command, args=(c, "PRESS"), daemon=True).start(),
+                    press_bg=col, font=(UI_FONT_SEMI, 8), padx=6, pady=5,
+                ).pack(side="left", expand=True, fill="x", padx=(0 if idx_a == 0 else 4, 0))
+            else:
+                # Grayed-out (disabled) Hibernate button when OS does not support hibernation
+                tk.Label(
+                    arow, text=txt, bg="#1A1A1D", fg="#55555A",
+                    font=(UI_FONT_SEMI, 8), padx=6, pady=5,
+                ).pack(side="left", expand=True, fill="x", padx=(0 if idx_a == 0 else 4, 0))
 
         def _refresh():
             if self._popup_root is None:
                 return
             try:
-                cpu_var.set(f"CPU {self.state['cpu']:.0f}%")
-                ram_var.set(f"RAM {self.state['ram']:.0f}%")
-                gpu_var.set(f"GPU {self.state['gpu']:.0f}%")
-                hw_txt = _format_hw_line()
-                if hw_txt:
-                    hw_var.set(hw_txt)
-                    if not hw_lbl.winfo_ismapped():
-                        hw_lbl.pack(fill="x", padx=10, pady=(0, 6), before=arow)
+                _update_chips()
                 status_var.set("● Home Assistant" if self.state["mqtt_connected"] else "● Offline")
                 status_lbl.config(fg=APPLE_GREEN if self.state["mqtt_connected"] else APPLE_RED)
                 _sync_tiles()
@@ -588,13 +646,18 @@ class UiController:
     # ------------------------------------------------------------------
     # Settings Window (General/MQTT, Interactive Sensor Picker, Monitors, Ambilight)
     # ------------------------------------------------------------------
-    def _show_settings(self) -> None:
+    def _show_settings(self, initial_tab: int = 0) -> None:
         if self._tk_root is None:
             return
         if self._settings_root is not None:
             try:
                 self._settings_root.lift()
                 self._settings_root.focus_force()
+                if initial_tab:
+                    for w in self._settings_root.winfo_children():
+                        if w.winfo_class() == "TNotebook":
+                            w.select(initial_tab)
+                            break
                 return
             except Exception:
                 self._settings_root = None
@@ -1047,6 +1110,11 @@ class UiController:
 
         win.protocol("WM_DELETE_WINDOW", on_close)
         win.bind("<Escape>", lambda _e: on_close())
+        if initial_tab:
+            try:
+                nb.select(initial_tab)
+            except Exception:
+                pass
         win.geometry("700x580")
         win.after(40, win.focus_force)
 

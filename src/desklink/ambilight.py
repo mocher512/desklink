@@ -359,8 +359,22 @@ class HyperHDRManager:
         self._watchdog_thread: Optional[threading.Thread] = None
         self._client = HyperHDRClient(port=int(cfg.get("ambilight_port", 8090)))
         self._available_effects: list[str] = []
+        self._rpc_ok: bool = False
+        self._last_error: str = ""
         self.state["ambilight_sync_brightness"] = bool(cfg.get("ambilight_sync_brightness", True))
         self.state["ambilight_mode"] = str(cfg.get("ambilight_mode") or "Ekran (Ambilight)")
+
+    def health_status(self) -> tuple[str, str]:
+        """Return ('unconfigured'|'ok'|'error', message) for smart popup tile state."""
+        if not self.enabled:
+            return ("unconfigured", "Ambilight nie skonfigurowany — kliknij, aby ustawić")
+        if not self.is_binary_available():
+            return ("error", "Brak binarki HyperHDR (vendor/hyperhdr)")
+        if not self.state.get("ambilight_running", False):
+            return ("error", self._last_error or "HyperHDR nie uruchomiony")
+        if not self._rpc_ok:
+            return ("error", self._last_error or f"Brak odpowiedzi HyperHDR na porcie {self.port}")
+        return ("ok", "HyperHDR połączony i aktywny")
 
     @property
     def enabled(self) -> bool:
@@ -497,7 +511,11 @@ class HyperHDRManager:
             return
         info = self._client.get_server_info()
         if not info:
+            self._rpc_ok = False
+            self._last_error = f"Brak odpowiedzi JSON-RPC :{self.port}"
             return
+        self._rpc_ok = True
+        self._last_error = ""
         if isinstance(info.get("effects"), list):
             self._available_effects = [
                 str(e.get("name")) for e in info["effects"] if isinstance(e, dict) and e.get("name")
