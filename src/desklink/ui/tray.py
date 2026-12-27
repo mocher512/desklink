@@ -348,8 +348,13 @@ class TrayController:
 
     def _handle_linux_scroll(self, delta: int) -> None:
         step = 5 if delta > 0 else -5
-        nxt = max(0, min(100, int(self.state["bri_all"]) + step))
-        self.brightness.set_brightness_target("all", nxt)
+        tv_only = bool((self.cfg.get("tv_mqtt_prefix") or "").strip()) and not self.state["has_laptop"] and not self.state["has_ext"]
+        if tv_only:
+            nxt = max(0, min(100, int(self.state["tv_contrast"]) + step))
+            self.mqtt_agent.set_tv_contrast(nxt)
+        else:
+            nxt = max(0, min(100, int(self.state["bri_all"]) + step))
+            self.brightness.set_brightness_target("all", nxt)
 
     def run(self) -> None:
         # On Linux prefer native D-Bus StatusNotifierItem (crisp RGBA icon + native Wayland scroll!)

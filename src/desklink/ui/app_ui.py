@@ -389,27 +389,30 @@ class UiController:
                     bg=APPLE_ELEV, press_bg=APPLE_CYAN, font=(UI_FONT_SEMI, 8), padx=6, pady=4,
                 ).pack(side="left", expand=True, fill="x", padx=(0 if idx_tp == 0 else 4, 0))
 
-        # Display Card (with 20/50/80/100% quick presets)
-        disp_card = make_card("EKRANY")
-        s_all, l_all = add_slider(disp_card, "all", "Wszystkie", self.state["bri_all"], APPLE_AMBER, lambda v: self.brightness.set_brightness_target("all", v))
-        if self.state["has_ext"]:
-            add_slider(disp_card, "ext", self.state["ext_name"], self.state["bri_ext"], "#FFB340", lambda v: self.brightness.set_brightness_target("ext", v))
-        if self.state["has_laptop"]:
-            add_slider(disp_card, "laptop", "Ekran laptopa", self.state["bri_laptop"], "#FFD60A", lambda v: self.brightness.set_brightness_target("laptop", v))
+        # Display Card (hidden in tv_only mode when TV OLED is the only screen, e.g. MultiPC / Klocek)
+        tv_only = bool(tv_pfx) and not self.state["has_laptop"] and not self.state["has_ext"]
+        s_all = l_all = None
+        if not tv_only:
+            disp_card = make_card("EKRANY")
+            s_all, l_all = add_slider(disp_card, "all", "Wszystkie", self.state["bri_all"], APPLE_AMBER, lambda v: self.brightness.set_brightness_target("all", v))
+            if self.state["has_ext"]:
+                add_slider(disp_card, "ext", self.state["ext_name"], self.state["bri_ext"], "#FFB340", lambda v: self.brightness.set_brightness_target("ext", v))
+            if self.state["has_laptop"]:
+                add_slider(disp_card, "laptop", "Ekran laptopa", self.state["bri_laptop"], "#FFD60A", lambda v: self.brightness.set_brightness_target("laptop", v))
 
-        prow = tk.Frame(disp_card, bg=APPLE_CARD)
-        prow.pack(fill="x", padx=12, pady=(2, 10))
-        for idx_p, p in enumerate((20, 50, 80, 100)):
-            def _do_preset(val=p):
-                last_edit["all"] = time.monotonic()
-                s_all.set(val)
-                l_all.set(f"{val}%")
-                threading.Thread(target=self.brightness.set_brightness_target, args=("all", val), daemon=True).start()
+            prow = tk.Frame(disp_card, bg=APPLE_CARD)
+            prow.pack(fill="x", padx=12, pady=(2, 10))
+            for idx_p, p in enumerate((20, 50, 80, 100)):
+                def _do_preset(val=p):
+                    last_edit["all"] = time.monotonic()
+                    s_all.set(val)
+                    l_all.set(f"{val}%")
+                    threading.Thread(target=self.brightness.set_brightness_target, args=("all", val), daemon=True).start()
 
-            make_apple_btn(
-                prow, f"{p}%", _do_preset,
-                bg=APPLE_ELEV, press_bg=APPLE_AMBER, font=(UI_FONT_SEMI, 8), padx=6, pady=4,
-            ).pack(side="left", expand=True, fill="x", padx=(0 if idx_p == 0 else 4, 0))
+                make_apple_btn(
+                    prow, f"{p}%", _do_preset,
+                    bg=APPLE_ELEV, press_bg=APPLE_AMBER, font=(UI_FONT_SEMI, 8), padx=6, pady=4,
+                ).pack(side="left", expand=True, fill="x", padx=(0 if idx_p == 0 else 4, 0))
 
         # Ambilight (HyperHDR) Card — presets, linked/separate brightness & WebUI shortcut
         if self.ambilight.enabled:
@@ -589,7 +592,7 @@ class UiController:
                 if (now - last_edit["vol"]) > 1.2:
                     s_vol.set(self.state["volume"])
                     l_vol.set(f"{self.state['volume']}%")
-                if (now - last_edit["all"]) > 1.5:
+                if s_all is not None and (now - last_edit["all"]) > 1.5:
                     s_all.set(self.state["bri_all"])
                     l_all.set(f"{self.state['bri_all']}%")
                 if s_tv_con is not None and (now - last_edit["tv_con"]) > 1.5:

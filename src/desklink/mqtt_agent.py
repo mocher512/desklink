@@ -413,7 +413,10 @@ class MqttAgent:
             except Exception:
                 pass
         elif cmd == "brightness":
-            self.brightness.set_brightness_target("all", payload, from_auto=True)
+            if self._tv_mqtt_prefix() and not self.state["has_laptop"] and not self.state["has_ext"]:
+                self.set_tv_contrast(payload)
+            else:
+                self.brightness.set_brightness_target("all", payload, from_auto=True)
         elif cmd == "brightness_laptop":
             self.brightness.set_brightness_target("laptop", payload, from_auto=True)
         elif cmd in ("brightness_lg", "brightness_ext"):
