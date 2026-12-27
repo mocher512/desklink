@@ -5,10 +5,12 @@ try:
     import fcntl
 except ImportError:  # Windows test runner
     fcntl = None  # type: ignore
+import asyncio
 import logging
 import os
 import shutil
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Any, Optional
@@ -47,6 +49,8 @@ class LinuxBackend(PlatformBackend):
         super().__init__(cfg)
         self._lock_fd = None
         self._inhibit_proc: Optional[subprocess.Popen] = None
+        self._dbus_inhibit_stop: Optional[threading.Event] = None
+        self._dbus_inhibit_thread: Optional[threading.Thread] = None
         self._rapl = RaplReader()
         self._audio = LinuxAudio()
         self._display = LinuxDisplay()
@@ -259,19 +263,112 @@ class LinuxBackend(PlatformBackend):
         self._input.press_special_key(name)
 
     # --- Power & Autostart ---
+    def _start_dbus_inhibit_thread(self) -> None:
+        """Hold freedesktop PowerManagement + ScreenSaver D-Bus inhibitions (KDE PowerDevil / GNOME)."""
+        if self._dbus_inhibit_thread is not None and self._dbus_inhibit_thread.is_alive():
+            return
+        stop_ev = threading.Event()
+        self._dbus_inhibit_stop = stop_ev
+
+        def _worker() -> None:
+            async def _hold() -> None:
+                from dbus_fast import BusType, Message, MessageType
+                from dbus_fast.aio import MessageBus
+
+                bus = await MessageBus(bus_type=BusType.SESSION).connect()
+                cookies: list[tuple[str, str, str, int]] = []
+                targets = (
+                    (
+                        "org.freedesktop.PowerManagement.Inhibit",
+                        "/org/freedesktop/PowerManagement/Inhibit",
+                        "org.freedesktop.PowerManagement.Inhibit",
+                    ),
+                    (
+                        "org.freedesktop.ScreenSaver",
+                        "/org/freedesktop/ScreenSaver",
+                        "org.freedesktop.ScreenSaver",
+                    ),
+                )
+                try:
+                    for dest, path, iface in targets:
+                        try:
+                            reply = await bus.call(
+                                Message(
+                                    destination=dest,
+                                    path=path,
+                                    interface=iface,
+                                    member="Inhibit",
+                                    signature="ss",
+                                    body=["DeskLink", "Blokada usypiania (Keep-Awake)"],
+                                )
+                            )
+                            if reply.message_type == MessageType.METHOD_RETURN and reply.body:
+                                cookie = int(reply.body[0])
+                                cookies.append((dest, path, iface, cookie))
+                                log.info("D-Bus Keep-Awake inhibit active on %s (cookie=%d)", dest, cookie)
+                        except Exception as ex:
+                            log.debug("D-Bus inhibit unavailable on %s: %s", dest, ex)
+
+                    while not stop_ev.is_set():
+                        await asyncio.sleep(0.4)
+                finally:
+                    for dest, path, iface, cookie in cookies:
+                        try:
+                            await bus.call(
+                                Message(
+                                    destination=dest,
+                                    path=path,
+                                    interface=iface,
+                                    member="UnInhibit",
+                                    signature="u",
+                                    body=[cookie],
+                                )
+                            )
+                        except Exception:
+                            pass
+                    try:
+                        bus.disconnect()
+                    except Exception:
+                        pass
+                    log.info("D-Bus Keep-Awake inhibit released")
+
+            try:
+                asyncio.run(_hold())
+            except Exception as ex:
+                log.warning("D-Bus Keep-Awake worker error: %s", ex)
+
+        t = threading.Thread(target=_worker, daemon=True, name="DeskLinkDbusInhibit")
+        self._dbus_inhibit_thread = t
+        t.start()
+
+    def _stop_dbus_inhibit_thread(self) -> None:
+        if self._dbus_inhibit_stop is not None:
+            self._dbus_inhibit_stop.set()
+            self._dbus_inhibit_stop = None
+        if self._dbus_inhibit_thread is not None:
+            try:
+                self._dbus_inhibit_thread.join(timeout=1.5)
+            except Exception:
+                pass
+            self._dbus_inhibit_thread = None
+
     def apply_keep_awake(self, enabled: bool) -> None:
         if enabled:
+            # 1) Session D-Bus inhibitors (KDE PowerDevil + ScreenSaver / GNOME) — blocks screen off, lock & auto-sleep
+            self._start_dbus_inhibit_thread()
+            # 2) systemd-logind idle inhibitor (does not require root/polkit, unlike --what=sleep block)
             if self._inhibit_proc is None or self._inhibit_proc.poll() is not None:
                 if shutil.which("systemd-inhibit"):
                     try:
                         self._inhibit_proc = subprocess.Popen(
-                            ["systemd-inhibit", "--what=idle:sleep", "--who=DeskLink", "--why=Keep-Awake", "sleep", "infinity"],
+                            ["systemd-inhibit", "--what=idle", "--who=DeskLink", "--why=Keep-Awake", "sleep", "infinity"],
                             stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL,
                         )
                     except Exception as ex:
                         log.warning("systemd-inhibit error: %s", ex)
         else:
+            self._stop_dbus_inhibit_thread()
             if self._inhibit_proc is not None and self._inhibit_proc.poll() is None:
                 try:
                     self._inhibit_proc.terminate()

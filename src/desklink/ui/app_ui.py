@@ -666,8 +666,43 @@ class UiController:
             py = max(w_top + 10, w_bottom - ph - 10)
             root.geometry(f"{pw}x{ph}+{px}+{py}")
         else:
-            sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
-            root.geometry(f"{pw}x{ph}+{sw - pw - 16}+{sh - ph - 56}")
+            # Always anchor popup to bottom-right corner of the monitor that holds the taskbar
+            mx, my, mw, mh = 0, 0, root.winfo_screenwidth(), root.winfo_screenheight()
+            try:
+                import re
+                import subprocess
+
+                out = subprocess.check_output(["xrandr", "--listactivemonitors"], text=True, timeout=1.5)
+                primary = None
+                monitors = []
+                for line in out.splitlines():
+                    m = re.search(r"(\d+)/\d+x(\d+)/\d+\+(\d+)\+(\d+)", line)
+                    if m:
+                        rect = (int(m.group(3)), int(m.group(4)), int(m.group(1)), int(m.group(2)))
+                        monitors.append(rect)
+                        if "+*" in line:
+                            primary = rect
+
+                # Check KDE Plasma panel's screen index if available
+                panel_idx = None
+                applets_rc = Path.home() / ".config" / "plasma-org.kde.plasma.desktop-appletsrc"
+                if applets_rc.exists():
+                    txt = applets_rc.read_text(encoding="utf-8", errors="ignore")
+                    pm = re.search(r"\[Containments\]\[\d+\][^\[]*lastScreen=(\d+)[^\[]*plugin=org\.kde\.panel", txt)
+                    if pm:
+                        panel_idx = int(pm.group(1))
+
+                if panel_idx is not None and 0 <= panel_idx < len(monitors):
+                    chosen = monitors[panel_idx]
+                else:
+                    chosen = primary or (monitors[0] if monitors else None)
+                if chosen is not None:
+                    mx, my, mw, mh = chosen
+            except Exception:
+                pass
+            px = max(mx + 12, mx + mw - pw - 16)
+            py = max(my + 12, my + mh - ph - 56)
+            root.geometry(f"{pw}x{ph}+{px}+{py}")
         root.after(30, root.focus_force)
 
     # ------------------------------------------------------------------
@@ -939,48 +974,82 @@ class UiController:
         ttk.Checkbutton(tab_bri, text="Synchronizuj 2. ekran z przyciskami jasności laptopa (Fn)", variable=v_fn_sync, style="DL.TCheckbutton").pack(anchor="w", padx=10, pady=6)
 
         # === TAB 4: Ambilight (HyperHDR) ===
+        # Read actual active device config straight from hyperhdr.db so UI always reflects reality!
+        live_tr = str(cfg.get("ambilight_transport", "webui") or "webui")
+        live_usb = str(cfg.get("ambilight_usb_port", "") or "")
+        live_baud = str(cfg.get("ambilight_usb_baudrate", 115200))
+        live_ip = str(cfg.get("ambilight_wled_ip", "") or "")
+        live_leds = str(cfg.get("ambilight_led_count", 60))
+        live_summary = "Brak zapisanej konfiguracji w HyperHDR"
+        try:
+            import sqlite3
+            from desklink.config import get_app_dir
+
+            hhdr_db = get_app_dir() / "hyperhdr_data" / "db" / "hyperhdr.db"
+            if hhdr_db.exists():
+                _conn = sqlite3.connect(str(hhdr_db))
+                _row = _conn.execute("SELECT config FROM settings WHERE type='device' LIMIT 1").fetchone()
+                _conn.close()
+                if _row and _row[0]:
+                    _dcfg = json.loads(_row[0])
+                    _dtype = str(_dcfg.get("type", "")).lower()
+                    if _dtype == "wled":
+                        live_tr = "ip"
+                        if _dcfg.get("host"):
+                            live_ip = str(_dcfg["host"])
+                        if _dcfg.get("currentLedCount"):
+                            live_leds = str(_dcfg["currentLedCount"])
+                        live_summary = f"● Aktywny w HyperHDR: Wi-Fi WLED ({live_ip} · {live_leds} LED)"
+                    elif _dtype in ("adalight", "serial"):
+                        live_tr = "usb"
+                        if _dcfg.get("output"):
+                            live_usb = str(_dcfg["output"])
+                        if _dcfg.get("rate"):
+                            live_baud = str(_dcfg["rate"])
+                        if _dcfg.get("currentLedCount"):
+                            live_leds = str(_dcfg["currentLedCount"])
+                        live_summary = f"● Aktywny w HyperHDR: USB Adalight ({live_usb} @ {live_baud} · {live_leds} LED)"
+                    elif _dtype:
+                        live_summary = f"● Aktywny w HyperHDR: {_dtype} (konfiguracja z WebUI)"
+        except Exception:
+            pass
+
         v_ambi_en = tk.BooleanVar(master=win, value=bool(cfg.get("ambilight_enabled", False)))
         v_ambi_port = tk.StringVar(master=win, value=str(cfg.get("ambilight_port", 8090)))
         v_ambi_off = tk.BooleanVar(master=win, value=bool(cfg.get("ambilight_auto_off_on_display_off", True)))
         v_ambi_res = tk.BooleanVar(master=win, value=bool(cfg.get("ambilight_auto_resume", True)))
         v_ambi_sync = tk.BooleanVar(master=win, value=bool(cfg.get("ambilight_sync_brightness", True)))
-        v_ambi_tr = tk.StringVar(master=win, value=str(cfg.get("ambilight_transport", "webui") or "webui"))
-        v_ambi_usb = tk.StringVar(master=win, value=str(cfg.get("ambilight_usb_port", "") or ""))
-        v_ambi_baud = tk.StringVar(master=win, value=str(cfg.get("ambilight_usb_baudrate", 115200)))
-        v_ambi_ip = tk.StringVar(master=win, value=str(cfg.get("ambilight_wled_ip", "") or ""))
-        v_ambi_leds = tk.StringVar(master=win, value=str(cfg.get("ambilight_led_count", 60)))
+        v_ambi_tr = tk.StringVar(master=win, value=live_tr)
+        v_ambi_usb = tk.StringVar(master=win, value=live_usb)
+        v_ambi_baud = tk.StringVar(master=win, value=live_baud)
+        v_ambi_ip = tk.StringVar(master=win, value=live_ip)
+        v_ambi_leds = tk.StringVar(master=win, value=live_leds)
 
         bin_path = find_hyperhdr_binary()
         bin_txt = f"Znaleziono binarkę HyperHDR: {bin_path}" if bin_path else "Brak binarki vendor/hyperhdr (pobierz przez fetch_vendors.py lub paczkę Release)"
-        tk.Label(tab_ambi, text=bin_txt, fg=APPLE_GREEN if bin_path else APPLE_AMBER, bg=APPLE_BG, font=(UI_FONT, 8), wraplength=540, justify="left").pack(anchor="w", padx=10, pady=(8, 4))
+        tk.Label(tab_ambi, text=bin_txt, fg=APPLE_GREEN if bin_path else APPLE_AMBER, bg=APPLE_BG, font=(UI_FONT, 8), wraplength=660, justify="left").pack(anchor="w", padx=10, pady=(6, 2))
+        live_lbl = tk.Label(tab_ambi, text=live_summary, fg=APPLE_GREEN, bg=APPLE_BG, font=(UI_FONT_SEMI, 9))
+        live_lbl.pack(anchor="w", padx=10, pady=(0, 4))
 
         ttk.Checkbutton(tab_ambi, text="Włącz wbudowany Ambilight (HyperHDR) — gdy wyłączone: 0% CPU / 0 MB RAM", variable=v_ambi_en, style="DL.TCheckbutton").pack(anchor="w", padx=10, pady=2)
         ttk.Checkbutton(tab_ambi, text="Łącz jasność podświetlenia LED z jasnością ekranu (Synchro)", variable=v_ambi_sync, style="DL.TCheckbutton").pack(anchor="w", padx=10, pady=2)
         ttk.Checkbutton(tab_ambi, text="Automatycznie gaś LED-y przy wygaszeniu ekranu / uśpieniu", variable=v_ambi_off, style="DL.TCheckbutton").pack(anchor="w", padx=10, pady=2)
         ttk.Checkbutton(tab_ambi, text="Automatycznie wznawiaj LED-y po wybudzeniu ekranu", variable=v_ambi_res, style="DL.TCheckbutton").pack(anchor="w", padx=10, pady=2)
 
-        # LED Transport Card (USB COM Adalight vs Wi-Fi WLED IP vs WebUI)
+        # LED Transport Card (USB COM Adalight vs Wi-Fi WLED IP vs WebUI) with clear green highlight!
         tr_card = tk.Frame(tab_ambi, bg=APPLE_CARD, highlightthickness=1, highlightbackground=APPLE_BORDER)
         tr_card.pack(fill="x", padx=10, pady=(8, 6))
         tk.Label(tr_card, text="POŁĄCZENIE Z KONTROLEREM LED (WLED)", fg=APPLE_CYAN, bg=APPLE_CARD, font=(UI_FONT_SEMI, 8)).pack(anchor="w", padx=10, pady=(6, 4))
 
         rrow = tk.Frame(tr_card, bg=APPLE_CARD)
-        rrow.pack(fill="x", padx=10, pady=(0, 6))
-        for val_tr, lbl_tr in (
-            ("usb", "🔌 USB (Adalight / COM)"),
-            ("ip", "📶 Wi-Fi / LAN (WLED IP)"),
-            ("webui", "⚙ Ręcznie w WebUI"),
-        ):
-            tk.Radiobutton(
-                rrow, text=lbl_tr, variable=v_ambi_tr, value=val_tr,
-                bg=APPLE_CARD, fg=APPLE_TEXT, selectcolor=APPLE_ELEV,
-                activebackground=APPLE_CARD, activeforeground=APPLE_TEXT, font=(UI_FONT, 8),
-            ).pack(side="left", padx=(0, 10))
+        rrow.pack(fill="x", padx=10, pady=(0, 8))
+        tr_mode_btns: dict[str, tk.Label] = {}
 
         usb_row = tk.Frame(tr_card, bg=APPLE_CARD)
-        usb_row.pack(fill="x", padx=10, pady=2)
-        tk.Label(usb_row, text="Port USB:", fg=APPLE_SUB, bg=APPLE_CARD, font=(UI_FONT, 8), width=11, anchor="w").pack(side="left")
-        usb_combo = ttk.Combobox(usb_row, textvariable=v_ambi_usb, values=list_serial_ports(), width=14)
+        usb_row.pack(fill="x", padx=10, pady=3)
+        usb_lbl = tk.Label(usb_row, text="Port USB:", fg=APPLE_SUB, bg=APPLE_CARD, font=(UI_FONT, 8), width=13, anchor="w")
+        usb_lbl.pack(side="left")
+        usb_combo = ttk.Combobox(usb_row, textvariable=v_ambi_usb, values=list_serial_ports(), width=15)
         usb_combo.pack(side="left", padx=(0, 6))
 
         def _scan_ports():
@@ -993,19 +1062,17 @@ class UiController:
                 fg=APPLE_GREEN if pts else APPLE_AMBER,
             )
 
-        make_apple_btn(usb_row, "🔍 Wykryj", _scan_ports, bg=APPLE_ELEV, font=(UI_FONT_SEMI, 8), padx=6, pady=2).pack(side="left", padx=(0, 8))
-        tk.Label(usb_row, text="Baud:", fg=APPLE_SUB, bg=APPLE_CARD, font=(UI_FONT, 8)).pack(side="left", padx=(0, 4))
-        ttk.Combobox(usb_row, textvariable=v_ambi_baud, values=["115200", "230400", "500000", "921600", "1000000"], width=9).pack(side="left")
-
-        tk.Label(
-            tr_card,
-            text="Wskazówka WLED USB: domyślna prędkość w WLED to 115200 (tryb Adalight, bez AWA/espHandshake).",
-            fg=APPLE_SUB, bg=APPLE_CARD, font=(UI_FONT, 7),
-        ).pack(anchor="w", padx=10, pady=(0, 4))
+        usb_scan_btn = make_apple_btn(usb_row, "🔍 Wykryj", _scan_ports, bg=APPLE_ELEV, font=(UI_FONT_SEMI, 8), padx=6, pady=2)
+        usb_scan_btn.pack(side="left", padx=(0, 8))
+        baud_lbl = tk.Label(usb_row, text="Baud:", fg=APPLE_SUB, bg=APPLE_CARD, font=(UI_FONT, 8))
+        baud_lbl.pack(side="left", padx=(0, 4))
+        baud_combo = ttk.Combobox(usb_row, textvariable=v_ambi_baud, values=["115200", "230400", "500000", "921600", "1000000"], width=9)
+        baud_combo.pack(side="left")
 
         ip_row = tk.Frame(tr_card, bg=APPLE_CARD)
-        ip_row.pack(fill="x", padx=10, pady=(2, 8))
-        tk.Label(ip_row, text="IP WLED:", fg=APPLE_SUB, bg=APPLE_CARD, font=(UI_FONT, 8), width=11, anchor="w").pack(side="left")
+        ip_row.pack(fill="x", padx=10, pady=(3, 8))
+        ip_lbl = tk.Label(ip_row, text="IP WLED:", fg=APPLE_SUB, bg=APPLE_CARD, font=(UI_FONT, 8), width=13, anchor="w")
+        ip_lbl.pack(side="left")
         wled_found_map: dict[str, tuple[str, int]] = {}
         ip_combo = ttk.Combobox(ip_row, textvariable=v_ambi_ip, width=22)
         ip_combo.pack(side="left", padx=(0, 6))
@@ -1016,7 +1083,7 @@ class UiController:
                 ip_val, led_cnt = wled_found_map[sel]
                 v_ambi_ip.set(ip_val)
                 v_ambi_leds.set(str(led_cnt))
-                v_ambi_tr.set("ip")
+                _select_transport("ip")
 
         ip_combo.bind("<<ComboboxSelected>>", _on_wled_selected)
 
@@ -1049,9 +1116,65 @@ class UiController:
 
             threading.Thread(target=_bg, daemon=True).start()
 
-        make_apple_btn(ip_row, "🔍 Wykryj WLED", _scan_wled, bg=APPLE_ELEV, font=(UI_FONT_SEMI, 8), padx=6, pady=2).pack(side="left", padx=(0, 8))
-        tk.Label(ip_row, text="LED:", fg=APPLE_SUB, bg=APPLE_CARD, font=(UI_FONT, 8)).pack(side="left", padx=(0, 4))
+        ip_scan_btn = make_apple_btn(ip_row, "🔍 Wykryj WLED", _scan_wled, bg=APPLE_ELEV, font=(UI_FONT_SEMI, 8), padx=6, pady=2)
+        ip_scan_btn.pack(side="left", padx=(0, 8))
+        tk.Label(ip_row, text="LED:", fg=APPLE_TEXT, bg=APPLE_CARD, font=(UI_FONT_SEMI, 8)).pack(side="left", padx=(0, 4))
         tk.Entry(ip_row, textvariable=v_ambi_leds, bg=APPLE_ELEV, fg=APPLE_TEXT, insertbackground=APPLE_TEXT, relief="flat", width=5, font=(UI_FONT, 9)).pack(side="left")
+
+        def _refresh_transport_highlight():
+            cur = v_ambi_tr.get().strip()
+            labels_map = {
+                "usb": "🔌 USB (Adalight)",
+                "ip": "📶 Wi-Fi / LAN (WLED IP)",
+                "webui": "⚙ Ręcznie w WebUI",
+            }
+            for k, btn in tr_mode_btns.items():
+                if k == cur:
+                    btn._set_colors(APPLE_GREEN, APPLE_GREEN, APPLE_PRESS, "#000000")
+                    btn.config(text=f"✓ {labels_map[k]}")
+                else:
+                    btn._set_colors(APPLE_ELEV, APPLE_HOVER, APPLE_PRESS, APPLE_SUB)
+                    btn.config(text=labels_map[k])
+            # Visually highlight active row and dim inactive row
+            if cur == "usb":
+                usb_lbl.config(text="● Port USB:", fg=APPLE_GREEN, font=(UI_FONT_SEMI, 8))
+                baud_lbl.config(fg=APPLE_TEXT)
+                usb_combo.config(state="normal")
+                baud_combo.config(state="normal")
+                ip_lbl.config(text="  IP WLED:", fg="#6E6E73", font=(UI_FONT, 8))
+                ip_combo.config(state="disabled")
+            elif cur == "ip":
+                ip_lbl.config(text="● IP WLED:", fg=APPLE_GREEN, font=(UI_FONT_SEMI, 8))
+                ip_combo.config(state="normal")
+                usb_lbl.config(text="  Port USB:", fg="#6E6E73", font=(UI_FONT, 8))
+                baud_lbl.config(fg="#6E6E73")
+                usb_combo.config(state="disabled")
+                baud_combo.config(state="disabled")
+            else:
+                usb_lbl.config(text="  Port USB:", fg="#6E6E73", font=(UI_FONT, 8))
+                baud_lbl.config(fg="#6E6E73")
+                usb_combo.config(state="disabled")
+                baud_combo.config(state="disabled")
+                ip_lbl.config(text="  IP WLED:", fg="#6E6E73", font=(UI_FONT, 8))
+                ip_combo.config(state="disabled")
+
+        def _select_transport(val: str):
+            v_ambi_tr.set(val)
+            _refresh_transport_highlight()
+
+        for idx_t, (val_tr, lbl_tr) in enumerate((
+            ("ip", "📶 Wi-Fi / LAN (WLED IP)"),
+            ("usb", "🔌 USB (Adalight)"),
+            ("webui", "⚙ Ręcznie w WebUI"),
+        )):
+            btn = make_apple_btn(
+                rrow, lbl_tr, lambda v=val_tr: _select_transport(v),
+                bg=APPLE_ELEV, fg=APPLE_SUB, font=(UI_FONT_SEMI, 8), padx=10, pady=6,
+            )
+            btn.pack(side="left", expand=True, fill="x", padx=(0 if idx_t == 0 else 6, 0))
+            tr_mode_btns[val_tr] = btn
+
+        _refresh_transport_highlight()
 
         def _apply_led_transport_live():
             self.cfg["ambilight_transport"] = v_ambi_tr.get().strip()
@@ -1176,7 +1299,11 @@ class UiController:
                 nb.select(initial_tab)
             except Exception:
                 pass
-        win.geometry("700x580")
+        win.update_idletasks()
+        req_w = max(760, win.winfo_reqwidth() + 20)
+        req_h = max(690, win.winfo_reqheight() + 20)
+        win.geometry(f"{req_w}x{req_h}")
+        win.minsize(720, 640)
         win.after(40, win.focus_force)
 
     # ------------------------------------------------------------------

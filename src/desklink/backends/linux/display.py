@@ -156,28 +156,73 @@ class LinuxDisplay:
                 continue
             vals: dict[int, tuple[int, int]] = {}
             caps: dict[int, list[int]] = {}
-            for code in (0x10, 0x12):
+            caps_str = ""
+
+            # 1) Parse full capabilities from `ddcutil --display N capabilities`
+            try:
+                cres = subprocess.run(
+                    [self._ddcutil, "--display", str(m.index), "capabilities"],
+                    capture_output=True, text=True, timeout=8, check=False,
+                )
+                caps_str = cres.stdout or ""
+                cur_feat: Optional[int] = None
+                in_vals = False
+                for line in caps_str.splitlines():
+                    mf = re.match(r"^\s*Feature:\s*([0-9A-Fa-f]{2})\b", line)
+                    if mf:
+                        cur_feat = int(mf.group(1), 16)
+                        caps.setdefault(cur_feat, [])
+                        in_vals = False
+                        continue
+                    if cur_feat is not None:
+                        if re.match(r"^\s*Values", line):
+                            in_vals = True
+                            continue
+                        if in_vals:
+                            mv = re.match(r"^\s*([0-9A-Fa-f]{2})\s*:", line)
+                            if mv:
+                                v = int(mv.group(1), 16)
+                                if v not in caps[cur_feat]:
+                                    caps[cur_feat].append(v)
+                            elif line.strip() and not line.startswith("      "):
+                                in_vals = False
+            except Exception:
+                pass
+
+            # 2) Query live values for all supported UI VCP features
+            target_codes = (0x10, 0x12, 0x14, 0x15, 0x16, 0x18, 0x1A, 0x60, 0x62, 0x8D, 0xD6, 0xDC)
+            probe_codes = [c for c in target_codes if (not caps or c in caps)]
+            for code in probe_codes:
                 try:
                     res = subprocess.run(
                         [self._ddcutil, "--display", str(m.index), "getvcp", f"{code:02x}", "--brief"],
                         capture_output=True, text=True, timeout=3, check=False,
                     )
-                    mt = re.search(r"VCP\s+[0-9A-Fa-f]+\s+\w+\s+(\d+)\s+(\d+)", res.stdout)
-                    if mt:
-                        caps[code] = []
-                        vals[code] = (int(mt.group(1)), int(mt.group(2)) or 100)
+                    out = res.stdout or ""
+                    # Continuous: VCP 10 C 65 100
+                    mc = re.search(r"VCP\s+[0-9A-Fa-f]+\s+C\s+(\d+)\s+(\d+)", out)
+                    if mc:
+                        caps.setdefault(code, [])
+                        vals[code] = (int(mc.group(1)), int(mc.group(2)) or 100)
+                        continue
+                    # Simple Non-Continuous: VCP 14 SNC x05
+                    ms = re.search(r"VCP\s+[0-9A-Fa-f]+\s+SNC\s+x([0-9A-Fa-f]+)", out)
+                    if ms:
+                        caps.setdefault(code, [])
+                        vals[code] = (int(ms.group(1), 16), 255)
                 except Exception:
                     pass
             if caps:
-                found.append(DdcMonitorCaps(index=m.index, name=m.name, vcp_caps=caps, values=vals))
+                found.append(DdcMonitorCaps(index=m.index, name=m.name, caps_str=caps_str, vcp_caps=caps, values=vals))
         return found
 
     def ddc_set_vcp(self, mon_index: int, code: int, value: int) -> bool:
         if not self._ddcutil:
             return False
         try:
+            val_arg = f"0x{int(value):02x}" if code in (0x14, 0x15, 0x60, 0x8D, 0xD6, 0xDC) else str(int(value))
             res = subprocess.run(
-                [self._ddcutil, "--display", str(mon_index), "setvcp", f"{code:02x}", str(int(value))],
+                [self._ddcutil, "--display", str(mon_index), "setvcp", f"{code:02x}", val_arg],
                 capture_output=True, timeout=4, check=False,
             )
             return res.returncode == 0

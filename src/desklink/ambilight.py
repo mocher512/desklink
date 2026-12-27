@@ -560,6 +560,9 @@ class HyperHDRManager:
             data_dir = get_app_dir() / "hyperhdr_data"
             data_dir.mkdir(parents=True, exist_ok=True)
             cmd = [str(binary), "--service", "--userdata", str(data_dir)]
+            if sys.platform != "win32" and os.environ.get("WAYLAND_DISPLAY"):
+                # On Wayland, HyperHDR needs GUI mode (no --service) + --pipewire to invoke Portal.ScreenCast!
+                cmd = [str(binary), "--pipewire", "--userdata", str(data_dir)]
             env = os.environ.copy()
             if sys.platform != "win32":
                 # Clean PyInstaller's LD_LIBRARY_PATH and point to HyperHDR's bundled shared libs!
