@@ -98,8 +98,10 @@ def fetch_hyperhdr(platform_name: str) -> None:
             if exe is None:
                 print("WARNING: hyperhdr.exe not found inside archive")
                 return
-            shutil.copytree(exe.parent, out_dir, dirs_exist_ok=True)
-            print(f"  Bundled HyperHDR Windows -> {out_dir}")
+            # Copy full HyperHDR root (bin + www/index.html + lut + effects), not just bin/!
+            src_root = exe.parent.parent if exe.parent.name.lower() == "bin" else exe.parent
+            shutil.copytree(src_root, out_dir, dirs_exist_ok=True)
+            print(f"  Bundled full HyperHDR Windows tree -> {out_dir}")
     else:
         asset = next(
             (a for a in assets if a["name"].lower().endswith(".tar.gz") and "x86_64" in a["name"].lower() and "linux" in a["name"].lower()),
