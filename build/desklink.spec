@@ -58,7 +58,7 @@ if sys.platform == "win32":
     py_sqlite = Path(sys.base_prefix) / "DLLs" / "sqlite3.dll"
     if py_sqlite.is_file():
         a.binaries = [
-            b for b in a.binaries if Path(b[0]).name.lower() != "sqlite3.dll"
+            b for b in a.binaries if b[0].replace("\\", "/").lower() != "sqlite3.dll"
         ]
         a.binaries.append(("sqlite3.dll", str(py_sqlite), "BINARY"))
 
