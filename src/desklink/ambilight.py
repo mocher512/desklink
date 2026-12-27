@@ -224,7 +224,7 @@ def build_hyperhdr_device_config(
             "maxRetry": 60,
             "output": port,
             "rate": max(9600, int(baudrate or 115200)),
-            "refreshTime": 0,
+            "refreshTime": 500,
             "type": "adalight",
             "white_channel_calibration": False,
         }
@@ -559,7 +559,7 @@ class HyperHDRManager:
                 return False
             data_dir = get_app_dir() / "hyperhdr_data"
             data_dir.mkdir(parents=True, exist_ok=True)
-            cmd = [str(binary), "--userdata", str(data_dir)]
+            cmd = [str(binary), "--service", "--userdata", str(data_dir)]
             env = os.environ.copy()
             if sys.platform != "win32":
                 # Clean PyInstaller's LD_LIBRARY_PATH and point to HyperHDR's bundled shared libs!
