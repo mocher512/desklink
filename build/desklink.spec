@@ -51,6 +51,17 @@ a = Analysis(
     noarchive=False,
 )
 
+# On Windows ensure _internal/sqlite3.dll always comes from Python's own DLLs/
+# (otherwise PyInstaller may pick up HyperHDR's vendor/hyperhdr/bin/sqlite3.dll
+# which lacks symbols required by Python's _sqlite3.pyd).
+if sys.platform == "win32":
+    py_sqlite = Path(sys.base_prefix) / "DLLs" / "sqlite3.dll"
+    if py_sqlite.is_file():
+        a.binaries = [
+            b for b in a.binaries if Path(b[0]).name.lower() != "sqlite3.dll"
+        ]
+        a.binaries.append(("sqlite3.dll", str(py_sqlite), "BINARY"))
+
 pyz = PYZ(a.pure)
 
 exe = EXE(

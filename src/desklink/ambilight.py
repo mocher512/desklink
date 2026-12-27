@@ -18,7 +18,6 @@ import random
 import re
 import shutil
 import socket
-import sqlite3
 import struct
 import subprocess
 import sys
@@ -255,6 +254,8 @@ def update_hyperhdr_db_device(db_path: Path, device_cfg: dict[str, Any], instanc
     """
     if not db_path.is_file():
         return False
+    import sqlite3
+
     conn = sqlite3.connect(str(db_path), timeout=5.0)
     try:
         cols = [r[1] for r in conn.execute("PRAGMA table_info(settings)").fetchall()]
