@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import json
 import logging
 import os
@@ -17,6 +18,7 @@ import random
 import re
 import shutil
 import socket
+import sqlite3
 import struct
 import subprocess
 import sys
@@ -199,39 +201,111 @@ def build_hyperhdr_device_config(
     baudrate: int = 115200,
     wled_ip: str = "",
     led_count: int = 60,
+    color_order: str = "rgb",
 ) -> Optional[dict[str, Any]]:
-    """Build HyperHDR JSON-RPC `device` block for either USB Adalight or Wi-Fi WLED IP."""
+    """Build HyperHDR v22 `device` settings block for USB Adalight (WLED-compatible) or Wi-Fi WLED IP.
+
+    Important for WLED over USB:
+    - `awa_mode` MUST be False (AWA protocol is HyperSerialESP-only; stock WLED speaks standard Adalight).
+    - `espHandshake` MUST be False for stock WLED.
+    - Default WLED serial baudrate is 115200 (configurable in WLED -> LED Preferences -> Serial baudrate).
+    """
     t = (transport or "webui").strip().lower()
-    count = max(1, min(2000, int(led_count or 60)))
+    order = (color_order or "rgb").strip().lower() or "rgb"
     if t == "usb":
         port = (usb_port or "").strip()
         if not port:
             return None
         return {
-            "type": "adalight",
+            "awa_mode": False,
+            "colorOrder": order,
+            "enable_ice_rgbw": False,
+            "espHandshake": False,
+            "forceSerialDetection": False,
+            "maxRetry": 60,
             "output": port,
             "rate": max(9600, int(baudrate or 115200)),
-            "hardwareLedCount": count,
-            "colorOrder": "rgb",
-            "latchTime": 0,
-            "rewriteTime": 1000,
-            "autoStart": True,
+            "refreshTime": 0,
+            "type": "adalight",
+            "white_channel_calibration": False,
         }
     if t == "ip":
         host = (wled_ip or "").strip()
         if not host:
             return None
         return {
-            "type": "wled",
-            "output": host,
-            "hardwareLedCount": count,
-            "colorOrder": "rgb",
+            "brightnessMax": True,
+            "brightnessMaxLevel": 255,
+            "colorOrder": order,
+            "host": host,
+            "maxRetry": 60,
+            "refreshTime": 15,
             "restoreOriginalState": True,
-            "overwriteBrightness": False,
-            "rewriteTime": 1000,
-            "autoStart": True,
+            "type": "wled",
         }
     return None
+
+
+def update_hyperhdr_db_device(db_path: Path, device_cfg: dict[str, Any], instance: int = 0) -> bool:
+    """Update the `device` row directly in HyperHDR's SQLite database (`hyperhdr.db`).
+
+    HyperHDR v22 protects `config/setconfig` behind `localAdminAuth`, so updating `hyperhdr.db`
+    while the sidecar is stopped and then restarting it is 100% reliable and preserves all
+    LED layout, zones, blackborder, and grabber settings.
+    """
+    if not db_path.is_file():
+        return False
+    conn = sqlite3.connect(str(db_path), timeout=5.0)
+    try:
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(settings)").fetchall()]
+        inst_col = "hyperhdr_instance" if "hyperhdr_instance" in cols else (
+            "hyperhdr_inst" if "hyperhdr_inst" in cols else None
+        )
+        if not inst_col:
+            return False
+
+        row = conn.execute(
+            f"SELECT config FROM settings WHERE type = 'device' AND {inst_col} = ?",
+            (instance,),
+        ).fetchone()
+
+        merged = dict(device_cfg)
+        if row and row[0]:
+            try:
+                old = json.loads(row[0])
+                if isinstance(old, dict) and old.get("colorOrder"):
+                    merged["colorOrder"] = old["colorOrder"]
+            except Exception:
+                pass
+
+        payload = json.dumps(merged, separators=(",", ":"))
+        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        if row is not None:
+            if "updated_at" in cols:
+                conn.execute(
+                    f"UPDATE settings SET config = ?, updated_at = ? WHERE type = 'device' AND {inst_col} = ?",
+                    (payload, now_iso, instance),
+                )
+            else:
+                conn.execute(
+                    f"UPDATE settings SET config = ? WHERE type = 'device' AND {inst_col} = ?",
+                    (payload, instance),
+                )
+        else:
+            if "updated_at" in cols:
+                conn.execute(
+                    f"INSERT INTO settings (type, config, {inst_col}, updated_at) VALUES ('device', ?, ?, ?)",
+                    (payload, instance, now_iso),
+                )
+            else:
+                conn.execute(
+                    f"INSERT INTO settings (type, config, {inst_col}) VALUES ('device', ?, ?)",
+                    (payload, instance),
+                )
+        conn.commit()
+        return True
+    finally:
+        conn.close()
 
 
 def find_hyperhdr_binary() -> Optional[Path]:
@@ -395,16 +469,22 @@ class HyperHDRManager:
     def is_binary_available(self) -> bool:
         return find_hyperhdr_binary() is not None
 
+    def db_path(self) -> Path:
+        return get_app_dir() / "hyperhdr_data" / "db" / "hyperhdr.db"
+
     def start(self) -> bool:
         """Start HyperHDR sidecar ONLY if ambilight_enabled is True."""
         if not self.enabled:
             return False
         self._client = HyperHDRClient(port=self.port)
         self._stop_event.clear()
+        self._crash_count = 0
+        # Apply configured USB/IP transport directly to hyperhdr.db BEFORE spawning
+        # so HyperHDR boots directly with the chosen driver (no JSON-RPC auth issues).
+        if self.cfg.get("ambilight_transport") in ("usb", "ip") and self.db_path().is_file():
+            self._write_transport_to_db()
         ok = self._spawn_process()
         if ok:
-            if self.cfg.get("ambilight_transport") in ("usb", "ip"):
-                threading.Thread(target=self._apply_transport_after_boot, daemon=True, name="DeskLinkHyperHDRCfg").start()
             if self._watchdog_thread is None or not self._watchdog_thread.is_alive():
                 self._watchdog_thread = threading.Thread(
                     target=self._watchdog_loop, daemon=True, name="DeskLinkHyperHDR"
@@ -412,22 +492,10 @@ class HyperHDRManager:
                 self._watchdog_thread.start()
         return ok
 
-    def _apply_transport_after_boot(self) -> None:
-        for _ in range(10):
-            if self._stop_event.is_set():
-                return
-            if self._client.get_server_info() is not None:
-                self.apply_transport_config()
-                return
-            time.sleep(0.8)
-
-    def apply_transport_config(self) -> bool:
-        """Push selected USB (Adalight) or WLED IP transport configuration to HyperHDR."""
-        if not self.enabled:
-            return False
+    def _write_transport_to_db(self) -> tuple[bool, str]:
         transport = str(self.cfg.get("ambilight_transport") or "webui").strip().lower()
         if transport == "webui":
-            return True
+            return (True, "Tryb ręczny WebUI (bez zmian w bazie HyperHDR)")
         dev_cfg = build_hyperhdr_device_config(
             transport,
             usb_port=str(self.cfg.get("ambilight_usb_port") or ""),
@@ -436,11 +504,48 @@ class HyperHDRManager:
             led_count=int(self.cfg.get("ambilight_led_count", 60) or 60),
         )
         if dev_cfg is None:
-            log.warning("Cannot apply Ambilight transport=%s (missing USB port or WLED IP)", transport)
-            return False
-        ok = self._client.set_device_config(dev_cfg)
-        log.info("Applied HyperHDR LED transport=%s (%s) -> ok=%s", transport, dev_cfg.get("output"), ok)
-        return ok
+            return (False, "Brak portu USB lub adresu IP WLED")
+        dbp = self.db_path()
+        if not dbp.is_file():
+            return (False, f"Brak bazy {dbp.name} (uruchom najpierw HyperHDR)")
+        try:
+            ok = update_hyperhdr_db_device(dbp, dev_cfg)
+            target_desc = (
+                f"USB {dev_cfg['output']} @ {dev_cfg['rate']} baud (Adalight)"
+                if transport == "usb"
+                else f"WLED IP {dev_cfg['host']}"
+            )
+            log.info("Updated HyperHDR SQLite device config -> %s (ok=%s)", target_desc, ok)
+            return (ok, target_desc if ok else "Nie udało się zapisać do hyperhdr.db")
+        except Exception as ex:
+            log.error("Failed to update hyperhdr.db: %s", ex)
+            return (False, f"Błąd zapisu hyperhdr.db: {ex}")
+
+    def apply_transport_config(self) -> tuple[bool, str]:
+        """Stop HyperHDR, write USB/IP device config into hyperhdr.db, and restart HyperHDR."""
+        if not self.enabled:
+            return (False, "Ambilight jest wyłączony")
+        transport = str(self.cfg.get("ambilight_transport") or "webui").strip().lower()
+        if transport == "webui":
+            ok = self.restart()
+            return (ok, "Zrestartowano HyperHDR (tryb ręczny WebUI)" if ok else "Nie udało się uruchomić HyperHDR")
+
+        # Stop HyperHDR first so Windows releases the exclusive lock on hyperhdr.db
+        self.stop()
+        time.sleep(0.4)
+        ok_db, msg = self._write_transport_to_db()
+        ok_start = self.start()
+        if ok_db and ok_start:
+            # Wait briefly for JSON-RPC to come back up so status updates cleanly
+            for _ in range(10):
+                if self._client.get_server_info() is not None:
+                    self.poll_status()
+                    break
+                time.sleep(0.35)
+            return (True, f"Zastosowano i zrestartowano HyperHDR ({msg})")
+        if not ok_db:
+            return (False, msg)
+        return (False, "Zapisano w bazie, ale nie udało się uruchomić HyperHDR")
 
     def _spawn_process(self) -> bool:
         with self._lock:
@@ -522,8 +627,15 @@ class HyperHDRManager:
 
     def restart(self) -> bool:
         self.stop()
-        time.sleep(0.3)
-        return self.start()
+        time.sleep(0.4)
+        ok = self.start()
+        if ok:
+            for _ in range(10):
+                if self._client.get_server_info() is not None:
+                    self.poll_status()
+                    break
+                time.sleep(0.35)
+        return ok
 
     def _watchdog_loop(self) -> None:
         while not self._stop_event.is_set():

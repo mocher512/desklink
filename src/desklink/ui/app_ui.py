@@ -429,6 +429,11 @@ class UiController:
             )
             ambi_sync_tile.pack(side="left", expand=True, fill="x", padx=(0, 4))
             make_apple_btn(
+                ahdr, "↻",
+                lambda: threading.Thread(target=self.ambilight.restart, daemon=True).start(),
+                bg=APPLE_ELEV, fg=APPLE_AMBER, padx=7, pady=5, font=(UI_FONT_SEMI, 8),
+            ).pack(side="right", padx=(4, 0))
+            make_apple_btn(
                 ahdr, "⚙ WebUI",
                 lambda: webbrowser.open(f"http://127.0.0.1:{self.ambilight.port}"),
                 bg=APPLE_ELEV, fg=APPLE_CYAN, padx=8, pady=5, font=(UI_FONT_SEMI, 8),
@@ -990,7 +995,13 @@ class UiController:
 
         make_apple_btn(usb_row, "🔍 Wykryj", _scan_ports, bg=APPLE_ELEV, font=(UI_FONT_SEMI, 8), padx=6, pady=2).pack(side="left", padx=(0, 8))
         tk.Label(usb_row, text="Baud:", fg=APPLE_SUB, bg=APPLE_CARD, font=(UI_FONT, 8)).pack(side="left", padx=(0, 4))
-        ttk.Combobox(usb_row, textvariable=v_ambi_baud, values=["115200", "500000", "1000000", "2000000"], width=9).pack(side="left")
+        ttk.Combobox(usb_row, textvariable=v_ambi_baud, values=["115200", "230400", "500000", "921600", "1000000"], width=9).pack(side="left")
+
+        tk.Label(
+            tr_card,
+            text="Wskazówka WLED USB: domyślna prędkość w WLED to 115200 (tryb Adalight, bez AWA/espHandshake).",
+            fg=APPLE_SUB, bg=APPLE_CARD, font=(UI_FONT, 7),
+        ).pack(anchor="w", padx=10, pady=(0, 4))
 
         ip_row = tk.Frame(tr_card, bg=APPLE_CARD)
         ip_row.pack(fill="x", padx=10, pady=(2, 8))
@@ -1052,20 +1063,48 @@ class UiController:
             for k in ("ambilight_transport", "ambilight_usb_port", "ambilight_usb_baudrate", "ambilight_wled_ip", "ambilight_led_count"):
                 disk[k] = self.cfg[k]
             save_config(disk, self._config_path)
-            if self.ambilight.enabled:
-                ok = self.ambilight.apply_transport_config()
-                status_lbl.config(
-                    text="Zastosowano połączenie LED w HyperHDR!" if ok else "Zapisano w config.json (uruchom HyperHDR aby zastosować).",
-                    fg=APPLE_GREEN if ok else APPLE_AMBER,
-                )
-            else:
-                status_lbl.config(text="Zapisano ustawienia połączenia LED w config.json.", fg=APPLE_GREEN)
+            if not self.ambilight.enabled:
+                status_lbl.config(text="Zapisano w config.json (włącz Ambilight i zapisz, aby uruchomić HyperHDR).", fg=APPLE_AMBER)
+                return
+            status_lbl.config(text="Zapisywanie do hyperhdr.db i restartowanie HyperHDR...", fg=APPLE_CYAN)
+
+            def _bg():
+                ok, msg = self.ambilight.apply_transport_config()
+
+                def _done():
+                    status_lbl.config(text=("✓ " if ok else "✕ ") + msg, fg=APPLE_GREEN if ok else APPLE_RED)
+
+                if self._settings_root is not None:
+                    win.after(0, _done)
+
+            threading.Thread(target=_bg, daemon=True).start()
+
+        def _restart_hyperhdr():
+            if not self.ambilight.enabled:
+                status_lbl.config(text="Ambilight jest wyłączony — włącz go najpierw i zapisz.", fg=APPLE_AMBER)
+                return
+            status_lbl.config(text="Restartowanie HyperHDR...", fg=APPLE_CYAN)
+
+            def _bg():
+                ok = self.ambilight.restart()
+
+                def _done():
+                    status_lbl.config(
+                        text="✓ HyperHDR zrestartowany i aktywny." if ok else "✕ Nie udało się zrestartować HyperHDR.",
+                        fg=APPLE_GREEN if ok else APPLE_RED,
+                    )
+
+                if self._settings_root is not None:
+                    win.after(0, _done)
+
+            threading.Thread(target=_bg, daemon=True).start()
 
         p_row = tk.Frame(tab_ambi, bg=APPLE_BG)
         p_row.pack(fill="x", padx=10, pady=(2, 4))
-        tk.Label(p_row, text="Port WebUI HyperHDR:", fg=APPLE_TEXT, bg=APPLE_BG, font=(UI_FONT, 8)).pack(side="left", padx=(0, 6))
-        tk.Entry(p_row, textvariable=v_ambi_port, bg=APPLE_CARD, fg=APPLE_TEXT, relief="flat", width=7, font=(UI_FONT, 9)).pack(side="left", padx=(0, 10))
-        make_apple_btn(p_row, "Zastosuj USB/IP teraz", _apply_led_transport_live, bg=APPLE_BLUE, fg="#FFFFFF", font=(UI_FONT_SEMI, 8), padx=8, pady=4).pack(side="left", padx=(0, 6))
+        tk.Label(p_row, text="Port WebUI:", fg=APPLE_TEXT, bg=APPLE_BG, font=(UI_FONT, 8)).pack(side="left", padx=(0, 6))
+        tk.Entry(p_row, textvariable=v_ambi_port, bg=APPLE_CARD, fg=APPLE_TEXT, relief="flat", width=6, font=(UI_FONT, 9)).pack(side="left", padx=(0, 8))
+        make_apple_btn(p_row, "Zastosuj USB/IP i przeładuj", _apply_led_transport_live, bg=APPLE_BLUE, fg="#FFFFFF", font=(UI_FONT_SEMI, 8), padx=8, pady=4).pack(side="left", padx=(0, 6))
+        make_apple_btn(p_row, "↻ Restartuj HyperHDR", _restart_hyperhdr, bg=APPLE_CARD, fg=APPLE_AMBER, font=(UI_FONT_SEMI, 8), padx=8, pady=4).pack(side="left", padx=(0, 6))
         make_apple_btn(
             p_row, "🌐 WebUI :8090",
             lambda: webbrowser.open(f"http://127.0.0.1:{v_ambi_port.get().strip() or '8090'}"),

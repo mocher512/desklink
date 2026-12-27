@@ -11,7 +11,13 @@ from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
-from desklink.ambilight import HyperHDRManager, WledDevice, build_hyperhdr_device_config, discover_wled_devices
+from desklink.ambilight import (
+    HyperHDRManager,
+    WledDevice,
+    build_hyperhdr_device_config,
+    discover_wled_devices,
+    update_hyperhdr_db_device,
+)
 from desklink.backends.base import NotificationRequest, PlatformBackend
 from desklink.backends.linux.telemetry import RaplReader, read_battery_power, read_drm_gpu, read_hwmon
 from desklink.backends.windows.display import parse_ddc_vcp_caps
@@ -187,18 +193,46 @@ class TestAmbilightLazy(unittest.TestCase):
         mgr._client.set_brightness.assert_not_called()
 
     def test_usb_vs_ip_device_config_builder(self):
-        usb_cfg = build_hyperhdr_device_config("usb", usb_port="COM4", baudrate=500000, led_count=72)
+        usb_cfg = build_hyperhdr_device_config("usb", usb_port="COM4", baudrate=115200, led_count=72)
         self.assertEqual(usb_cfg["type"], "adalight")
         self.assertEqual(usb_cfg["output"], "COM4")
-        self.assertEqual(usb_cfg["rate"], 500000)
-        self.assertEqual(usb_cfg["hardwareLedCount"], 72)
+        self.assertEqual(usb_cfg["rate"], 115200)
+        self.assertFalse(usb_cfg["awa_mode"])
+        self.assertFalse(usb_cfg["espHandshake"])
 
         ip_cfg = build_hyperhdr_device_config("ip", wled_ip="192.168.1.155", led_count=60)
         self.assertEqual(ip_cfg["type"], "wled")
-        self.assertEqual(ip_cfg["output"], "192.168.1.155")
+        self.assertEqual(ip_cfg["host"], "192.168.1.155")
         self.assertTrue(ip_cfg["restoreOriginalState"])
 
         self.assertIsNone(build_hyperhdr_device_config("webui"))
+
+    def test_update_hyperhdr_db_device_preserves_color_order(self):
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as td:
+            dbp = Path(td) / "hyperhdr.db"
+            conn = sqlite3.connect(str(dbp))
+            conn.execute("CREATE TABLE settings (type TEXT, config TEXT, hyperhdr_instance INTEGER, updated_at TEXT)")
+            conn.execute(
+                "INSERT INTO settings VALUES ('device', ?, 0, '2026-01-01T00:00:00Z')",
+                (json.dumps({"type": "wled", "host": "192.168.1.53", "colorOrder": "grb"}),),
+            )
+            conn.commit()
+            conn.close()
+
+            usb_cfg = build_hyperhdr_device_config("usb", usb_port="COM5", baudrate=115200)
+            self.assertTrue(update_hyperhdr_db_device(dbp, usb_cfg))
+
+            conn = sqlite3.connect(str(dbp))
+            saved = json.loads(conn.execute("SELECT config FROM settings WHERE type='device'").fetchone()[0])
+            conn.close()
+            self.assertEqual(saved["type"], "adalight")
+            self.assertEqual(saved["output"], "COM5")
+            self.assertEqual(saved["rate"], 115200)
+            self.assertFalse(saved["awa_mode"])
+            self.assertFalse(saved["espHandshake"])
+            self.assertEqual(saved["colorOrder"], "grb")
 
     def test_wled_discovery_filters_valid_devices(self):
         with (

@@ -426,6 +426,12 @@ class TrayController:
                     lambda i, it: webbrowser.open(f"http://127.0.0.1:{self.ambilight.port}"),
                 )
             )
+            items.append(
+                pystray.MenuItem(
+                    "↻ Restartuj HyperHDR",
+                    lambda i, it: _bg(self.ambilight.restart),
+                )
+            )
 
         items.extend([
             pystray.MenuItem("🌐 Otwórz Touchpad w przeglądarce (:8765)", lambda i, it: self._open_touchpad_browser()),
