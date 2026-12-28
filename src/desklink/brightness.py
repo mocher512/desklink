@@ -248,6 +248,7 @@ class BrightnessController:
         if not from_auto and self.state["auto_brightness"]:
             self.state["auto_brightness"] = False
             self.state["auto_paused"] = True
+            self._persist_auto_brightness(False)
             self._publish("auto_brightness", "OFF", True)
             log.info("Manual brightness change (%s%%) paused auto-brightness", val)
 
@@ -331,6 +332,7 @@ class BrightnessController:
         if self.state["auto_brightness"]:
             self.state["auto_brightness"] = False
             self.state["auto_paused"] = True
+            self._persist_auto_brightness(False)
             self._publish("auto_brightness", "OFF", True)
         cal = self.calibration()
         new_ext = max(
@@ -359,6 +361,14 @@ class BrightnessController:
         if self.state["has_ext"]:
             self._publish("brightness_lg", str(self.state["bri_ext"]), True)
 
+    def _persist_auto_brightness(self, enabled: bool) -> None:
+        try:
+            disk = load_config(self._config_path)
+            disk["auto_brightness"] = bool(enabled)
+            save_config(disk, self._config_path)
+        except Exception:
+            pass
+
     def set_auto_brightness(self, enabled: bool, manual_pause: bool = False) -> None:
         self.state["auto_brightness"] = bool(enabled)
         if enabled:
@@ -367,12 +377,7 @@ class BrightnessController:
                 self.set_brightness_target("all", compute_circadian_brightness(), from_auto=True)
         else:
             self.state["auto_paused"] = bool(manual_pause)
-        try:
-            disk = load_config(self._config_path)
-            disk["auto_brightness"] = bool(enabled)
-            save_config(disk, self._config_path)
-        except Exception:
-            pass
+        self._persist_auto_brightness(bool(enabled))
         self._publish("auto_brightness", "ON" if enabled else "OFF", True)
         self._on_ui_refresh()
 
