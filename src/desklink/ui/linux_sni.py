@@ -13,6 +13,7 @@ import asyncio
 import logging
 import os
 import threading
+import time
 from typing import Callable, Optional
 
 from PIL import Image
@@ -32,6 +33,16 @@ def pil_to_sni_pixmap(img: Image.Image) -> list[list]:
     argb[2::4] = raw[1::4]
     argb[3::4] = raw[2::4]
     return [[w, h, bytes(argb)]]
+
+
+_last_sni_click: tuple[int, int, float] = (0, 0, 0.0)
+
+
+def get_last_sni_click(max_age: float = 5.0) -> Optional[tuple[int, int]]:
+    x, y, ts = _last_sni_click
+    if (x > 0 or y > 0) and (time.monotonic() - ts) <= max_age:
+        return (x, y)
+    return None
 
 
 class LinuxStatusNotifierTray:
@@ -155,10 +166,16 @@ class LinuxStatusNotifierTray:
 
             @method()
             def ContextMenu(self, x: "i", y: "i"):
+                global _last_sni_click
+                if int(x) > 0 or int(y) > 0:
+                    _last_sni_click = (int(x), int(y), time.monotonic())
                 threading.Thread(target=parent._on_context_menu, args=(int(x), int(y)), daemon=True).start()
 
             @method()
             def Activate(self, x: "i", y: "i"):
+                global _last_sni_click
+                if int(x) > 0 or int(y) > 0:
+                    _last_sni_click = (int(x), int(y), time.monotonic())
                 threading.Thread(target=parent._on_activate, daemon=True).start()
 
             @method()

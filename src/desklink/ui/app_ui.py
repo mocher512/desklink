@@ -593,20 +593,13 @@ class UiController:
             )
             ambi_lock_btn.pack(side="left", padx=(5, 0))
 
-        # === 6. TRYBY I POWIADOMIENIA (NO Lampka HA!) ===
-        mode_card = make_card("TRYBY I POWIADOMIENIA")
+        # === 6. TRYBY (Auto + WLED) ===
+        mode_card = make_card("TRYBY")
         mgrid = tk.Frame(mode_card, bg=APPLE_CARD)
         mgrid.pack(fill="x", padx=10, pady=(0, 8))
 
         def _tile_style(active: bool, accent: str):
             return (accent, accent, APPLE_PRESS, "#FFFFFF") if active else (APPLE_ELEV, APPLE_HOVER, APPLE_PRESS, APPLE_SUB)
-
-        auto_btn = make_apple_btn(
-            mgrid, "☀ Auto (HA)",
-            lambda: threading.Thread(target=self.brightness.set_auto_brightness, args=(not self.state["auto_brightness"], False), daemon=True).start(),
-            font=(UI_FONT_SEMI, 8), padx=4, pady=5,
-        )
-        auto_btn.grid(row=0, column=0, sticky="ew", padx=(0, 3), pady=(0, 4))
 
         def _toggle_notif_mute():
             nxt = not bool(self.state.get("notifications_muted", False))
@@ -618,25 +611,34 @@ class UiController:
             self.mqtt_agent.publish_state("notifications_muted", "ON" if nxt else "OFF", True)
             self.mqtt_agent._on_ui_refresh()
 
-        notif_btn = make_apple_btn(mgrid, "🔔 Powiadom.", _toggle_notif_mute, font=(UI_FONT_SEMI, 8), padx=4, pady=5)
-        notif_btn.grid(row=0, column=1, sticky="ew", padx=(3, 0), pady=(0, 4))
+        notif_btn = None
+        auto_btn = make_apple_btn(
+            mgrid, "☀ Auto (HA)",
+            lambda: threading.Thread(target=self.brightness.set_auto_brightness, args=(not self.state["auto_brightness"], False), daemon=True).start(),
+            font=(UI_FONT_SEMI, 8), padx=4, pady=5,
+        )
 
         led_btn = grab_btn = None
         if self.ambilight.enabled:
+            auto_btn.grid(row=0, column=0, sticky="ew", padx=(0, 3))
             led_btn = make_apple_btn(
                 mgrid, "💡 Taśma LED",
                 lambda: threading.Thread(target=self.ambilight.set_enabled_state, args=(not self.state["ambilight_on"],), daemon=True).start(),
                 font=(UI_FONT_SEMI, 8), padx=4, pady=5,
             )
-            led_btn.grid(row=1, column=0, sticky="ew", padx=(0, 3))
+            led_btn.grid(row=0, column=1, sticky="ew", padx=3)
             grab_btn = make_apple_btn(
                 mgrid, "🖥 Śledź ekran",
                 lambda: threading.Thread(target=self.ambilight.set_grabber, args=(not self.state["ambilight_grabber"],), daemon=True).start(),
                 font=(UI_FONT_SEMI, 8), padx=4, pady=5,
             )
-            grab_btn.grid(row=1, column=1, sticky="ew", padx=(3, 0))
-        mgrid.columnconfigure(0, weight=1)
-        mgrid.columnconfigure(1, weight=1)
+            grab_btn.grid(row=0, column=2, sticky="ew", padx=(3, 0))
+            mgrid.columnconfigure(0, weight=1)
+            mgrid.columnconfigure(1, weight=1)
+            mgrid.columnconfigure(2, weight=1)
+        else:
+            auto_btn.grid(row=0, column=0, sticky="ew")
+            mgrid.columnconfigure(0, weight=1)
 
         # === 6B. SZYBKIE AKCJE HA: ASYSTENT GŁOSOWY + WYCISZENIE POWIADOMIEŃ ===
         quick_row = tk.Frame(outer, bg=APPLE_BG)
@@ -697,9 +699,10 @@ class UiController:
 
             auto_btn._set_colors(*_tile_style(self.state["auto_brightness"], APPLE_GREEN))
             auto_btn.config(text="☀ Auto (HA) · WŁ" if self.state["auto_brightness"] else "☀ Auto (HA) · WYŁ")
-            muted = bool(self.state.get("notifications_muted", False))
-            notif_btn._set_colors(*_tile_style(not muted, APPLE_GREEN if not muted else APPLE_AMBER))
-            notif_btn.config(text="🔕 Wyciszone" if muted else "🔔 Powiad. · WŁ")
+            if notif_btn is not None:
+                muted = bool(self.state.get("notifications_muted", False))
+                notif_btn._set_colors(*_tile_style(not muted, APPLE_GREEN if not muted else APPLE_AMBER))
+                notif_btn.config(text="🔕 Wyciszone" if muted else "🔔 Powiad. · WŁ")
 
             if led_btn is not None:
                 led_btn._set_colors(*_tile_style(self.state["ambilight_on"], APPLE_AMBER))
@@ -852,13 +855,14 @@ class UiController:
             py = max(w_top + 10, min(w_bottom - ph - 10, w_bottom - ph - 10))
             root.geometry(f"{pw}x{ph}+{px}+{py}")
         else:
-            # Linux multi-monitor aware positioning (handles stacked/vertical monitors!)
+            # Linux multi-monitor aware positioning (always anchor to primary (*) taskbar monitor on Wayland!)
             mon_x, mon_y = 0, 0
             mon_w, mon_h = root.winfo_screenwidth(), root.winfo_screenheight()
+            is_wayland = bool(os.environ.get("WAYLAND_DISPLAY"))
             try:
                 cur_x, cur_y = root.winfo_pointerxy()
             except Exception:
-                cur_x, cur_y = -1, -1
+                cur_x, cur_y = 0, 0
             try:
                 xr = shutil.which("xrandr")
                 if xr:
@@ -871,7 +875,9 @@ class UiController:
                             is_prim = "*" in line.split()[1] if len(line.split()) > 1 else False
                             mons_geo.append((mx, my, mw, mh, is_prim))
                     chosen = None
-                    if cur_x >= 0 and cur_y >= 0:
+                    # On X11 (not Wayland), trust non-zero cursor coordinates; on Wayland XWayland returns stale (0,0),
+                    # so ALWAYS prefer the primary (*) monitor where the KDE/GNOME taskbar lives!
+                    if not is_wayland and (cur_x > 0 or cur_y > 0):
                         for mx, my, mw, mh, is_prim in mons_geo:
                             if mx <= cur_x < mx + mw and my <= cur_y < my + mh:
                                 chosen = (mx, my, mw, mh)
