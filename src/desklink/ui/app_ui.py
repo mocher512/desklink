@@ -419,21 +419,23 @@ class UiController:
 
         _update_chips()
 
-        # === 3. PODŚWIETLENIE LED (WLED / HYPERHDR) ===
+        # === 3. PODŚWIETLENIE LED (WLED / HYPERHDR) — kompaktowy nagłówek w jednej linii ===
         ambi_mode_btns: dict[str, tk.Label] = {}
         if self.ambilight.enabled:
-            ambi_card = make_card("PODŚWIETLENIE LED (WLED / HYPERHDR)")
+            ambi_card = tk.Frame(outer, bg=APPLE_CARD, highlightthickness=1, highlightbackground=APPLE_BORDER)
+            ambi_card.pack(fill="x", padx=12, pady=(0, 4))
             ahdr = tk.Frame(ambi_card, bg=APPLE_CARD)
-            ahdr.pack(fill="x", padx=10, pady=(0, 5))
+            ahdr.pack(fill="x", padx=10, pady=(5, 4))
+            tk.Label(ahdr, text="PODŚWIETLENIE LED", fg=APPLE_SUB, bg=APPLE_CARD, font=(UI_FONT_SEMI, 8)).pack(side="left")
             make_apple_btn(
-                ahdr, "↻ Restartuj",
+                ahdr, "↻",
                 lambda: threading.Thread(target=self.ambilight.restart, daemon=True).start(),
-                bg=APPLE_ELEV, fg=APPLE_AMBER, padx=7, pady=3, font=(UI_FONT_SEMI, 8),
+                bg=APPLE_ELEV, fg=APPLE_AMBER, padx=6, pady=1, font=(UI_FONT_SEMI, 8),
             ).pack(side="right", padx=(4, 0))
             make_apple_btn(
-                ahdr, "⚙ WebUI :8090",
+                ahdr, f"⚙ :{self.ambilight.port}",
                 lambda: webbrowser.open(f"http://127.0.0.1:{self.ambilight.port}"),
-                bg=APPLE_ELEV, fg=APPLE_CYAN, padx=7, pady=3, font=(UI_FONT_SEMI, 8),
+                bg=APPLE_ELEV, fg=APPLE_CYAN, padx=6, pady=1, font=(UI_FONT_SEMI, 8),
             ).pack(side="right")
 
             short_labels = {
@@ -442,15 +444,15 @@ class UiController:
                 "Fiolet": "🟣 Fiolet", "Czerwony": "🔴 Czerw.", "Zielony": "🟢 Zielony",
             }
             pgrid = tk.Frame(ambi_card, bg=APPLE_CARD)
-            pgrid.pack(fill="x", padx=10, pady=(0, 8))
+            pgrid.pack(fill="x", padx=10, pady=(0, 6))
             for idx_m, m_name in enumerate(AMBILIGHT_MODES):
                 r, c = divmod(idx_m, 3)
                 b = make_apple_btn(
                     pgrid, short_labels.get(m_name, m_name),
                     lambda mn=m_name: threading.Thread(target=self.ambilight.set_mode, args=(mn,), daemon=True).start(),
-                    bg=APPLE_ELEV, press_bg=APPLE_CYAN, font=(UI_FONT_SEMI, 8), padx=4, pady=4,
+                    bg=APPLE_ELEV, press_bg=APPLE_CYAN, font=(UI_FONT_SEMI, 8), padx=4, pady=2,
                 )
-                b.grid(row=r, column=c, sticky="ew", padx=(0 if c == 0 else 4, 0), pady=(0 if r == 0 else 4, 0))
+                b.grid(row=r, column=c, sticky="ew", padx=(0 if c == 0 else 4, 0), pady=(0 if r == 0 else 3, 0))
                 pgrid.columnconfigure(c, weight=1)
                 ambi_mode_btns[m_name] = b
 
@@ -496,13 +498,38 @@ class UiController:
         ambi_lock_btn = None
         mon_sliders: dict[str, tuple[ApplePillSlider, tk.StringVar]] = {}
 
+        _reposition_cb = {"fn": None}
         if not tv_only:
             s_all, l_all, all_lbox = add_slider(
                 bri_card, "all", "☀ Wszystkie", self.state["bri_all"], APPLE_AMBER,
                 lambda v: self.brightness.set_brightness_target("all", v),
             )
+            mons = self.backend.list_monitors()
+            mon_expanded = {"open": False}
+            mon_details = tk.Frame(bri_card, bg=APPLE_CARD)
+
+            if mons:
+                exp_btn = make_apple_btn(
+                    all_lbox, f"▸ Ekrany ({len(mons)})", lambda: None,
+                    bg="#263040", fg=APPLE_CYAN, font=(UI_FONT_SEMI, 7), padx=6, pady=1,
+                )
+                exp_btn.pack(side="left", padx=(6, 0))
+
+                def _toggle_mons():
+                    mon_expanded["open"] = not mon_expanded["open"]
+                    if mon_expanded["open"]:
+                        mon_details.pack(fill="x", after=prow)
+                        exp_btn.config(text=f"▾ Ekrany ({len(mons)})")
+                    else:
+                        mon_details.pack_forget()
+                        exp_btn.config(text=f"▸ Ekrany ({len(mons)})")
+                    if _reposition_cb["fn"] is not None:
+                        root.after(15, _reposition_cb["fn"])
+
+                exp_btn.bind("<Button-1>", lambda _e: _toggle_mons())
+
             prow = tk.Frame(bri_card, bg=APPLE_CARD)
-            prow.pack(fill="x", padx=10, pady=(0, 6))
+            prow.pack(fill="x", padx=10, pady=(0, 5))
             for idx_p, p in enumerate((20, 50, 80, 100)):
                 def _do_preset(val=p):
                     last_edit["all"] = time.monotonic()
@@ -510,12 +537,11 @@ class UiController:
                     l_all.set(f"{val}%")
                     threading.Thread(target=self.brightness.set_brightness_target, args=("all", val), daemon=True).start()
 
-                make_apple_btn(prow, f"{p}%", _do_preset, bg=APPLE_ELEV, press_bg=APPLE_AMBER, font=(UI_FONT_SEMI, 8), padx=4, pady=3).pack(
+                make_apple_btn(prow, f"{p}%", _do_preset, bg=APPLE_ELEV, press_bg=APPLE_AMBER, font=(UI_FONT_SEMI, 8), padx=4, pady=2).pack(
                     side="left", expand=True, fill="x", padx=(0 if idx_p == 0 else 4, 0)
                 )
 
-            # Individual monitor rows (multi-monitor safe!)
-            mons = self.backend.list_monitors()
+            # Individual monitor rows (collapsed by default for compact height — click "▸ Ekrany" to expand!)
             smap = self.cfg.setdefault("monitor_sync_map", {})
             mvals = self.state.get("monitor_values") or {}
             for m in mons:
@@ -523,7 +549,7 @@ class UiController:
                 m_key = f"mon:{m.name}"
                 last_edit[m_key] = 0.0
                 msld, mvar, mlbox = add_slider(
-                    bri_card, m_key, None, init_mv, "#FFD60A" if m.is_internal else "#FFB340",
+                    mon_details, m_key, None, init_mv, "#FFD60A" if m.is_internal else "#FFB340",
                     lambda v, mn=m.name: self.brightness.set_brightness_target(mn, v),
                 )
                 mon_sliders[m.name] = (msld, mvar)
@@ -927,6 +953,21 @@ class UiController:
             px = max(mon_x + 12, min(mon_x + mon_w - pw - 14, mon_x + mon_w - pw - 16))
             py = max(mon_y + 12, min(mon_y + mon_h - ph - 54, mon_y + mon_h - ph - 54))
             root.geometry(f"{pw}x{ph}+{px}+{py}")
+
+        def _reposition_popup():
+            if self._popup_root is not root:
+                return
+            root.update_idletasks()
+            npw = max(388, root.winfo_reqwidth())
+            nph = root.winfo_reqheight()
+            if sys.platform != "win32":
+                npx = max(mon_x + 12, min(mon_x + mon_w - npw - 14, mon_x + mon_w - npw - 16))
+                npy = max(mon_y + 12, min(mon_y + mon_h - nph - 54, mon_y + mon_h - nph - 54))
+                root.geometry(f"{npw}x{nph}+{npx}+{npy}")
+            else:
+                root.geometry(f"{npw}x{nph}")
+
+        _reposition_cb["fn"] = _reposition_popup
         root.after(30, root.focus_force)
 
     # ------------------------------------------------------------------
@@ -991,17 +1032,36 @@ class UiController:
         nb.add(tab_audio, text="🔊 Dźwięk i Asystent HA")
 
         # ================================================================
-        # TAB 1: OGÓLNE I HA (100% optional HA!)
+        # TAB 1: OGÓLNE I HA (scrollable so nothing is ever clipped on 14" HiDPI!)
         # ================================================================
+        def _make_scroll_tab(tab_frame):
+            cv = tk.Canvas(tab_frame, bg=APPLE_BG, highlightthickness=0)
+            sbar = ttk.Scrollbar(tab_frame, orient="vertical", command=cv.yview)
+            body = tk.Frame(cv, bg=APPLE_BG)
+            body.bind("<Configure>", lambda _e: cv.configure(scrollregion=cv.bbox("all")))
+            win_id = cv.create_window((0, 0), window=body, anchor="nw")
+            cv.bind("<Configure>", lambda e: cv.itemconfig(win_id, width=e.width))
+            cv.configure(yscrollcommand=sbar.set)
+            cv.pack(side="left", fill="both", expand=True)
+            sbar.pack(side="right", fill="y")
+            def _on_wheel(ev):
+                delta = -1 if (getattr(ev, "delta", 0) > 0 or getattr(ev, "num", 0) == 4) else 1
+                cv.yview_scroll(delta * 2, "units")
+            for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                cv.bind(seq, _on_wheel)
+                body.bind(seq, _on_wheel)
+            return body
+
+        gen_body = _make_scroll_tab(tab_gen)
         v_ha_en = tk.BooleanVar(master=win, value=bool(cfg.get("ha_enabled", True)))
         ttk.Checkbutton(
-            tab_gen,
-            text="Włącz integrację z Home Assistant (MQTT) — po wyłączeniu działa 100% lokalnie bez błędów HA",
+            gen_body,
+            text="Włącz integrację z Home Assistant (MQTT) — bez niej działa 100% lokalnie",
             variable=v_ha_en, style="DL.TCheckbutton",
-        ).pack(anchor="w", padx=10, pady=(8, 4))
+        ).pack(anchor="w", padx=12, pady=(8, 4))
 
-        form = tk.Frame(tab_gen, bg=APPLE_BG)
-        form.pack(fill="x", padx=10, pady=2)
+        form = tk.Frame(gen_body, bg=APPLE_BG)
+        form.pack(fill="x", padx=12, pady=2)
         form.columnconfigure(0, weight=3)
         form.columnconfigure(1, weight=2)
 
@@ -1041,10 +1101,10 @@ class UiController:
             ("🔕 Wycisz powiadomienia (Nie przeszkadzać)", v_notif_mute),
             ("Dźwięki powiadomień", v_notif_snd),
         ]:
-            ttk.Checkbutton(tab_gen, text=txt, variable=var, style="DL.TCheckbutton").pack(anchor="w", padx=10, pady=1)
+            ttk.Checkbutton(gen_body, text=txt, variable=var, style="DL.TCheckbutton").pack(anchor="w", padx=12, pady=2)
 
-        gen_btns = tk.Frame(tab_gen, bg=APPLE_BG)
-        gen_btns.pack(fill="x", padx=10, pady=(8, 4))
+        gen_btns = tk.Frame(gen_body, bg=APPLE_BG)
+        gen_btns.pack(fill="x", padx=12, pady=(8, 10))
         make_apple_btn(
             gen_btns, f"🌐 Otwórz Touchpad (:{cfg.get('remote_port', 8765)})",
             lambda: webbrowser.open(f"http://{self.state.get('ip') or '127.0.0.1'}:{cfg.get('remote_port', 8765)}"),
@@ -1073,7 +1133,7 @@ class UiController:
         top_s.pack(fill="x", padx=10, pady=(6, 4))
         tk.Label(
             top_s,
-            text="Niezależny wybór: 👁 Podgląd lokalny w aplikacji vs 📡 Wysyłanie do Home Assistanta + interwał i próg szybkiej zmiany.",
+            text="Wysyła cyklicznie co [Co ile s]. Gdy zaznaczysz ⚡ Skok, wyśle natychmiast po zmianie wartości o min. Δ.",
             fg=APPLE_SUB, bg=APPLE_BG, font=(UI_FONT, 9),
         ).pack(anchor="w")
 
@@ -1111,9 +1171,9 @@ class UiController:
         tk.Label(hdr_s, text="👁 Apka", fg=APPLE_CYAN, bg=APPLE_ELEV, font=(UI_FONT_SEMI, 9), width=7).pack(side="left")
         tk.Label(hdr_s, text="📡 HA", fg=APPLE_GREEN, bg=APPLE_ELEV, font=(UI_FONT_SEMI, 9), width=7).pack(side="left")
         tk.Label(hdr_s, text="Co ile [s]", fg=APPLE_SUB, bg=APPLE_ELEV, font=(UI_FONT_SEMI, 9), width=8).pack(side="left")
-        tk.Label(hdr_s, text="⚡ Szybka", fg=APPLE_AMBER, bg=APPLE_ELEV, font=(UI_FONT_SEMI, 9), width=8).pack(side="left")
-        tk.Label(hdr_s, text="Δ Próg", fg=APPLE_SUB, bg=APPLE_ELEV, font=(UI_FONT_SEMI, 9), width=7).pack(side="left")
-        tk.Label(hdr_s, text="Odczyt", fg=APPLE_SUB, bg=APPLE_ELEV, font=(UI_FONT_SEMI, 9), anchor="w").pack(side="left", padx=6)
+        tk.Label(hdr_s, text="⚡ Skok", fg=APPLE_AMBER, bg=APPLE_ELEV, font=(UI_FONT_SEMI, 9), width=7).pack(side="left")
+        tk.Label(hdr_s, text="Zmiana Δ", fg=APPLE_SUB, bg=APPLE_ELEV, font=(UI_FONT_SEMI, 9), width=8).pack(side="left")
+        tk.Label(hdr_s, text="Aktualny odczyt", fg=APPLE_SUB, bg=APPLE_ELEV, font=(UI_FONT_SEMI, 9), anchor="w").pack(side="left", padx=6)
 
         canvas = tk.Canvas(sc_frame, bg=APPLE_CARD, highlightthickness=0, height=340)
         sb = ttk.Scrollbar(sc_frame, orient="vertical", command=canvas.yview)
@@ -1254,10 +1314,29 @@ class UiController:
         l_canvas.pack(side="left", fill="both", expand=True)
         l_sb.pack(side="right", fill="y")
 
-        # --- Card A: WLED / Ambilight (HyperHDR) with clean single-mode dynamic UI + Hz (FPS) ---
+        # --- Card A: WLED / Ambilight (HyperHDR) with clean single-mode dynamic UI + Hz (FPS) + live CPU/RAM ---
         wcard = tk.Frame(l_body, bg=APPLE_CARD, highlightthickness=1, highlightbackground=APPLE_BORDER)
         wcard.pack(fill="x", padx=10, pady=(8, 6))
-        tk.Label(wcard, text="🌈 WLED / AMBILIGHT (HYPERHDR)", fg=APPLE_CYAN, bg=APPLE_CARD, font=(UI_FONT_SEMI, 8)).pack(anchor="w", padx=10, pady=(6, 3))
+        whdr = tk.Frame(wcard, bg=APPLE_CARD)
+        whdr.pack(fill="x", padx=10, pady=(6, 3))
+        tk.Label(whdr, text="🌈 WLED / AMBILIGHT (HYPERHDR)", fg=APPLE_CYAN, bg=APPLE_CARD, font=(UI_FONT_SEMI, 9, "bold")).pack(side="left")
+        hyper_res_lbl = tk.Label(whdr, text="⚡ HyperHDR: sprawdzam...", fg=APPLE_SUB, bg=APPLE_CARD, font=(MONO_FONT, 8))
+        hyper_res_lbl.pack(side="right")
+
+        def _poll_hyper_res():
+            if self._settings_root is not win:
+                return
+            try:
+                if self.ambilight.enabled and self.state.get("ambilight_running", False):
+                    hcpu, hram = self.ambilight.get_resource_usage()
+                    hyper_res_lbl.config(text=f"⚡ HyperHDR: {hcpu:.1f}% CPU · {hram:.1f} MB RAM", fg=APPLE_GREEN)
+                else:
+                    hyper_res_lbl.config(text="⚡ HyperHDR: wyłączony (0% CPU · 0 MB RAM)", fg=APPLE_SUB)
+                win.after(1500, _poll_hyper_res)
+            except Exception:
+                pass
+
+        win.after(300, _poll_hyper_res)
 
         v_ambi_en = tk.BooleanVar(master=win, value=bool(cfg.get("ambilight_enabled", False)))
         v_ambi_off = tk.BooleanVar(master=win, value=bool(cfg.get("ambilight_auto_off_on_display_off", True)))
@@ -1619,17 +1698,58 @@ class UiController:
         in_cb.bind("<<ComboboxSelected>>", _on_in_sel)
         _refresh_inputs()
 
-        vu_var = tk.DoubleVar(master=win, value=0.0)
-        vu_pb = ttk.Progressbar(vcard, variable=vu_var, maximum=100.0, length=420)
-        vu_pb.pack(fill="x", padx=10, pady=(3, 4))
+        # Color segmented Canvas VU-meter (25 FPS: green 0-65%, amber 65-85%, red clip 85-100%)
+        vu_row = tk.Frame(vcard, bg=APPLE_CARD)
+        vu_row.pack(fill="x", padx=12, pady=(4, 6))
+        vu_canvas = tk.Canvas(vu_row, height=18, bg="#121214", highlightthickness=1, highlightbackground=APPLE_BORDER)
+        vu_canvas.pack(side="left", fill="x", expand=True)
+        vu_pct_lbl = tk.Label(vu_row, text="0%", fg=APPLE_SUB, bg=APPLE_CARD, font=(MONO_FONT, 9), width=5, anchor="e")
+        vu_pct_lbl.pack(side="left", padx=(6, 0))
+        vu_peak = {"val": 0.0}
+
+        def _draw_vu(lv: float):
+            if self._settings_root is not win:
+                return
+            try:
+                lv = max(0.0, min(1.0, float(lv)))
+                vu_peak["val"] = max(lv, vu_peak["val"] * 0.90)
+                w = max(200, vu_canvas.winfo_width())
+                h = 18
+                vu_canvas.delete("all")
+                segs = 28
+                gap = 2
+                sw_s = max(3, (w - (segs + 1) * gap) / segs)
+                lit = int(round(lv * segs))
+                pk_idx = int(round(vu_peak["val"] * segs)) - 1
+                for i in range(segs):
+                    x0 = gap + i * (sw_s + gap)
+                    x1 = x0 + sw_s
+                    ratio = (i + 1) / segs
+                    if i < lit:
+                        col = APPLE_RED if ratio > 0.85 else (APPLE_AMBER if ratio > 0.65 else APPLE_GREEN)
+                    elif i == pk_idx and vu_peak["val"] > 0.05:
+                        col = "#FFFFFF"
+                    else:
+                        col = "#242428"
+                    vu_canvas.create_rectangle(x0, 3, x1, h - 3, fill=col, outline="")
+                pct = int(round(lv * 100))
+                vu_pct_lbl.config(
+                    text=f"{pct}%",
+                    fg=APPLE_RED if pct > 85 else (APPLE_AMBER if pct > 65 else (APPLE_GREEN if pct > 5 else APPLE_SUB)),
+                )
+            except Exception:
+                pass
+
+        win.after(60, lambda: _draw_vu(0.0))
 
         def _test_mic():
             if not self.voice:
                 return
-            status_lbl.config(text="Test mikrofonu (6 s) — powiedz coś, pasek poniżej powinien reagować...", fg=APPLE_CYAN)
+            vu_peak["val"] = 0.0
+            status_lbl.config(text="Test mikrofonu (6 s) — mów do mikrofonu (zielony=OK, żółty=głośno, czerwony=przester)", fg=APPLE_CYAN)
             self.voice.start_mic_vu_test(
                 v_in_dev.get().strip(),
-                on_level=lambda lv: win.after(0, lambda x=lv: vu_var.set(round(x * 100.0, 1))) if self._settings_root else None,
+                on_level=lambda lv: win.after(0, lambda x=lv: _draw_vu(x)) if self._settings_root is win else None,
                 duration=6.0,
             )
 
@@ -1839,8 +1959,13 @@ class UiController:
                 nb.select(initial_tab)
             except Exception:
                 pass
-        win.geometry("940x760")
-        win.minsize(820, 640)
+        win.update_idletasks()
+        sw_s, sh_s = win.winfo_screenwidth(), win.winfo_screenheight()
+        # Fit safely even on 14" HiDPI monitors (e.g. 1920x1080 @ 145% scale -> ~745px logical height)
+        w_w = min(920, max(760, sw_s - 60))
+        w_h = min(660, max(560, sh_s - 90))
+        win.geometry(f"{w_w}x{w_h}")
+        win.minsize(740, 520)
         win.after(40, win.focus_force)
 
     # ------------------------------------------------------------------

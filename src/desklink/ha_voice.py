@@ -346,7 +346,7 @@ def measure_mic_level_rms(pcm_bytes: bytes) -> float:
     samples = struct.unpack(f"<{count}h", pcm_bytes[: count * 2])
     mean_sq = sum(s * s for s in samples) / max(1, count)
     rms = math.sqrt(mean_sq) / 32768.0
-    return min(1.0, rms * 4.5)
+    return min(1.0, rms * 6.5)
 
 
 class HaVoiceManager:
@@ -425,12 +425,12 @@ class HaVoiceManager:
             proc = None
             try:
                 if sys.platform != "win32" and shutil.which("parec"):
-                    cmd = ["parec", "--format=s16le", "--rate=16000", "--channels=1"]
+                    cmd = ["parec", "--format=s16le", "--rate=16000", "--channels=1", "--latency-msec=40"]
                     if input_device_id:
                         cmd.extend(["--device", input_device_id])
                     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
                     while not self._mic_test_stop.is_set() and time.monotonic() < deadline:
-                        chunk = proc.stdout.read(3200) if proc.stdout else b""
+                        chunk = proc.stdout.read(1280) if proc.stdout else b""
                         if not chunk:
                             break
                         on_level(measure_mic_level_rms(chunk))
@@ -463,6 +463,7 @@ class HaVoiceManager:
             ws = None
             rec_proc = None
             try:
+                log.info("HA Assist: starting voice session (pipeline=%s)", self.cfg.get("voice_pipeline_id") or "default")
                 self.state["voice_listening"] = True
                 self._on_ui_refresh()
                 # Subtle start chime
@@ -544,6 +545,7 @@ class HaVoiceManager:
                         elif et in ("run-end", "error"):
                             break
                 if tts_url:
+                    log.info("HA Assist: playing TTS reply")
                     play_audio_url(
                         tts_url,
                         output_device_id=str(self.cfg.get("voice_output_device") or ""),
@@ -562,6 +564,10 @@ class HaVoiceManager:
                     ws.close()
                 self.state["voice_listening"] = False
                 self._on_ui_refresh()
+                try:
+                    self._busy_lock.release()
+                except RuntimeError:
+                    pass
                 self._busy_lock.release()
 
         threading.Thread(target=_worker, daemon=True, name="DeskLinkAssist").start()

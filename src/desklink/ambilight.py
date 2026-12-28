@@ -492,6 +492,7 @@ class HyperHDRManager:
         self._rpc_ok: bool = False
         self._last_error: str = ""
         self._crash_count: int = 0
+        self._ps_proc = None
         self.state["ambilight_sync_brightness"] = bool(cfg.get("ambilight_sync_brightness", True))
         self.state["ambilight_mode"] = str(cfg.get("ambilight_mode") or "Ekran (Ambilight)")
 
@@ -517,6 +518,27 @@ class HyperHDRManager:
 
     def is_binary_available(self) -> bool:
         return find_hyperhdr_binary() is not None
+
+    def get_resource_usage(self) -> tuple[float, float]:
+        """Return live (cpu_percent, ram_mb) for the HyperHDR sidecar process (0.0, 0.0 when stopped)."""
+        if not self.enabled or not self.state.get("ambilight_running", False):
+            self._ps_proc = None
+            return (0.0, 0.0)
+        try:
+            import psutil
+
+            pid = self._proc.pid if (self._proc is not None and self._proc.poll() is None) else None
+            if pid is None:
+                return (0.0, 0.0)
+            if self._ps_proc is None or self._ps_proc.pid != pid:
+                self._ps_proc = psutil.Process(pid)
+                self._ps_proc.cpu_percent(interval=None)
+            cpu = round(float(self._ps_proc.cpu_percent(interval=None)), 1)
+            ram_mb = round(float(self._ps_proc.memory_info().rss) / (1024.0 * 1024.0), 1)
+            return (cpu, ram_mb)
+        except Exception:
+            self._ps_proc = None
+            return (0.0, 0.0)
 
     def db_path(self) -> Path:
         return get_app_dir() / "hyperhdr_data" / "db" / "hyperhdr.db"
