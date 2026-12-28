@@ -3,7 +3,11 @@ from __future__ import annotations
 
 import ctypes
 import logging
+import os
 import queue
+import re
+import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -634,6 +638,29 @@ class UiController:
         mgrid.columnconfigure(0, weight=1)
         mgrid.columnconfigure(1, weight=1)
 
+        # === 6B. SZYBKIE AKCJE HA: ASYSTENT GŁOSOWY + WYCISZENIE POWIADOMIEŃ ===
+        quick_row = tk.Frame(outer, bg=APPLE_BG)
+        quick_row.pack(fill="x", padx=12, pady=(0, 6))
+
+        def _trigger_voice_btn():
+            if self.voice and self.voice.assist_enabled:
+                threading.Thread(target=self.voice.trigger_assist_listen, daemon=True).start()
+            else:
+                self._close_popup()
+                self.open_settings(3)
+
+        assist_quick_btn = make_apple_btn(
+            quick_row, "🎙 Wywołaj Asystenta HA", _trigger_voice_btn,
+            bg="#1E2F3B", hover_bg="#263D4E", fg=APPLE_CYAN, font=(UI_FONT_SEMI, 8), padx=8, pady=6,
+        )
+        assist_quick_btn.pack(side="left", expand=True, fill="x", padx=(0, 4))
+
+        mute_quick_btn = make_apple_btn(
+            quick_row, "🔔 Powiadomienia AKTYWNE", _toggle_notif_mute,
+            bg=APPLE_CARD, hover_bg=APPLE_ELEV, fg=APPLE_TEXT, font=(UI_FONT_SEMI, 8), padx=8, pady=6,
+        )
+        mute_quick_btn.pack(side="left", expand=True, fill="x", padx=(4, 0))
+
         # === 7. ZASILANIE (LARGE ICONS STACKED ABOVE CLEAR LABELS!) ===
         pwr_card = make_card("ZASILANIE")
         prow_p = tk.Frame(pwr_card, bg=APPLE_CARD)
@@ -697,6 +724,24 @@ class UiController:
                 awake_btn._set_style("#142D4C", "#70D6FF", APPLE_BLUE, thick=2)
             else:
                 awake_btn._set_style(APPLE_ELEV, APPLE_SUB, APPLE_BORDER, thick=1)
+
+            # Sync quick HA Assist + Notifications Mute buttons
+            if self.state.get("voice_listening", False):
+                assist_quick_btn.config(text="🎙 Słucham (HA Assist)...")
+                assist_quick_btn._set_colors(APPLE_CYAN, APPLE_CYAN, APPLE_PRESS, "#000000")
+            elif self.voice and self.voice.assist_enabled:
+                assist_quick_btn.config(text="🎙 Wywołaj Asystenta HA")
+                assist_quick_btn._set_colors("#16324A", "#1E4260", APPLE_PRESS, APPLE_CYAN)
+            else:
+                assist_quick_btn.config(text="🎙 Skonfiguruj Asystenta HA")
+                assist_quick_btn._set_colors(APPLE_CARD, APPLE_ELEV, APPLE_PRESS, APPLE_SUB)
+
+            if self.state.get("notifications_muted", False):
+                mute_quick_btn.config(text="🔕 Powiadomienia WYCISZONE")
+                mute_quick_btn._set_colors("#3A1D1D", "#4D2525", APPLE_PRESS, APPLE_RED)
+            else:
+                mute_quick_btn.config(text="🔔 Wycisz powiadomienia")
+                mute_quick_btn._set_colors(APPLE_CARD, APPLE_ELEV, APPLE_PRESS, APPLE_GREEN)
 
         _sync_tiles()
 
@@ -773,30 +818,78 @@ class UiController:
         root.bind("<Enter>", _cancel_leave)
         root.bind("<Leave>", _schedule_leave)
         root.update_idletasks()
-        pw = max(368, root.winfo_reqwidth())
+        pw = max(388, root.winfo_reqwidth())
         ph = root.winfo_reqheight()
         if sys.platform == "win32":
             from ctypes import wintypes as wt
             from desklink.ui.tray import get_tray_hover_x
 
-            wa = wt.RECT()
-            if ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(wa), 0):
-                w_left, w_top, w_right, w_bottom = wa.left, wa.top, wa.right, wa.bottom
+            class MONITORINFO(ctypes.Structure):
+                _fields_ = [
+                    ("cbSize", wt.DWORD),
+                    ("rcMonitor", wt.RECT),
+                    ("rcWork", wt.RECT),
+                    ("dwFlags", wt.DWORD),
+                ]
+
+            pt = wt.POINT()
+            has_pt = bool(ctypes.windll.user32.GetCursorPos(ctypes.byref(pt)))
+            hx = get_tray_hover_x()
+            if has_pt:
+                hmon = ctypes.windll.user32.MonitorFromPoint(pt, 2)
+                mi = MONITORINFO()
+                mi.cbSize = ctypes.sizeof(MONITORINFO)
+                if hmon and ctypes.windll.user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                    w_left, w_top, w_right, w_bottom = mi.rcWork.left, mi.rcWork.top, mi.rcWork.right, mi.rcWork.bottom
+                else:
+                    w_left, w_top = 0, 0
+                    w_right, w_bottom = root.winfo_screenwidth(), root.winfo_screenheight() - 48
             else:
                 w_left, w_top = 0, 0
                 w_right, w_bottom = root.winfo_screenwidth(), root.winfo_screenheight() - 48
-            hx = get_tray_hover_x()
-            if hx is not None:
-                cx = hx
-            else:
-                pt = wt.POINT()
-                cx = pt.x if ctypes.windll.user32.GetCursorPos(ctypes.byref(pt)) else (w_right - pw // 2)
+            cx = hx if hx is not None else (pt.x if has_pt else (w_right - pw // 2))
             px = max(w_left + 10, min(w_right - pw - 10, cx - pw // 2))
-            py = max(w_top + 10, w_bottom - ph - 10)
+            py = max(w_top + 10, min(w_bottom - ph - 10, w_bottom - ph - 10))
             root.geometry(f"{pw}x{ph}+{px}+{py}")
         else:
-            sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
-            root.geometry(f"{pw}x{ph}+{sw - pw - 16}+{sh - ph - 56}")
+            # Linux multi-monitor aware positioning (handles stacked/vertical monitors!)
+            mon_x, mon_y = 0, 0
+            mon_w, mon_h = root.winfo_screenwidth(), root.winfo_screenheight()
+            try:
+                cur_x, cur_y = root.winfo_pointerxy()
+            except Exception:
+                cur_x, cur_y = -1, -1
+            try:
+                xr = shutil.which("xrandr")
+                if xr:
+                    out = subprocess.run([xr, "--listmonitors"], capture_output=True, text=True, timeout=1.5, check=False).stdout
+                    mons_geo: list[tuple[int, int, int, int, bool]] = []
+                    for line in out.splitlines():
+                        m = re.search(r"(\d+)/\d+x(\d+)/\d+\+(-?\d+)\+(-?\d+)", line)
+                        if m:
+                            mw, mh, mx, my = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))
+                            is_prim = "*" in line.split()[1] if len(line.split()) > 1 else False
+                            mons_geo.append((mx, my, mw, mh, is_prim))
+                    chosen = None
+                    if cur_x >= 0 and cur_y >= 0:
+                        for mx, my, mw, mh, is_prim in mons_geo:
+                            if mx <= cur_x < mx + mw and my <= cur_y < my + mh:
+                                chosen = (mx, my, mw, mh)
+                                break
+                    if chosen is None:
+                        for mx, my, mw, mh, is_prim in mons_geo:
+                            if is_prim:
+                                chosen = (mx, my, mw, mh)
+                                break
+                    if chosen is None and mons_geo:
+                        chosen = mons_geo[0][:4]
+                    if chosen is not None:
+                        mon_x, mon_y, mon_w, mon_h = chosen
+            except Exception:
+                pass
+            px = max(mon_x + 12, min(mon_x + mon_w - pw - 14, mon_x + mon_w - pw - 16))
+            py = max(mon_y + 12, min(mon_y + mon_h - ph - 54, mon_y + mon_h - ph - 54))
+            root.geometry(f"{pw}x{ph}+{px}+{py}")
         root.after(30, root.focus_force)
 
     # ------------------------------------------------------------------
@@ -825,13 +918,13 @@ class UiController:
         win.attributes("-topmost", True)
         win.resizable(True, True)
 
-        f_body = 10 if sys.platform != "win32" else 9
+        f_body = 11 if sys.platform != "win32" else 10
         style = ttk.Style(win)
         style.theme_use("clam")
         style.configure("DL.TNotebook", background=APPLE_BG, borderwidth=0)
         style.configure(
-            "DL.TNotebook.Tab", background=APPLE_CARD, foreground="#C8C8CE",
-            padding=[14, 8], font=(UI_FONT_SEMI, 9, "bold"), borderwidth=0,
+            "DL.TNotebook.Tab", background=APPLE_CARD, foreground="#D0D0D8",
+            padding=[18, 10], font=(UI_FONT_SEMI, 10, "bold"), borderwidth=0,
         )
         style.map(
             "DL.TNotebook.Tab",
@@ -840,8 +933,9 @@ class UiController:
         )
         style.configure("DL.TCheckbutton", background=APPLE_BG, foreground=APPLE_TEXT, font=(UI_FONT, f_body))
         style.map("DL.TCheckbutton", background=[("active", APPLE_BG)], indicatorcolor=[("selected", APPLE_GREEN), ("!selected", APPLE_ELEV)])
+        style.configure("TCombobox", fieldbackground=APPLE_ELEV, background=APPLE_ELEV, foreground=APPLE_TEXT, arrowcolor=APPLE_TEXT, padding=5)
 
-        tk.Label(win, text="Ustawienia DeskLink", fg=APPLE_TEXT, bg=APPLE_BG, font=(UI_FONT_SEMI, 13, "bold")).pack(anchor="w", padx=14, pady=(10, 4))
+        tk.Label(win, text="⚙ Ustawienia DeskLink", fg=APPLE_TEXT, bg=APPLE_BG, font=(UI_FONT_SEMI, 15, "bold")).pack(anchor="w", padx=18, pady=(14, 6))
         brow = tk.Frame(win, bg=APPLE_BG)
         brow.pack(side="bottom", fill="x", padx=14, pady=(6, 10))
         status_lbl = tk.Label(win, text="", fg=APPLE_GREEN, bg=APPLE_BG, font=(UI_FONT_SEMI, 9))
@@ -942,28 +1036,49 @@ class UiController:
         top_s.pack(fill="x", padx=10, pady=(6, 4))
         tk.Label(
             top_s,
-            text="Niezależny wybór: 👁 Podgląd lokalny w aplikacji vs 📡 Wysyłanie do Home Assistanta.",
-            fg=APPLE_SUB, bg=APPLE_BG, font=(UI_FONT, 8),
+            text="Niezależny wybór: 👁 Podgląd lokalny w aplikacji vs 📡 Wysyłanie do Home Assistanta + interwał i próg szybkiej zmiany.",
+            fg=APPLE_SUB, bg=APPLE_BG, font=(UI_FONT, 9),
         ).pack(anchor="w")
 
+        # Global polling frequency bar at the top of Sensors tab
+        g_freq = tk.Frame(tab_sens, bg=APPLE_CARD, highlightthickness=1, highlightbackground=APPLE_BORDER)
+        g_freq.pack(fill="x", padx=12, pady=(2, 6))
+        tk.Label(g_freq, text="⏱ Globalna częstotliwość wysyłki [s]:", fg=APPLE_TEXT, bg=APPLE_CARD, font=(UI_FONT_SEMI, 9)).pack(side="left", padx=(10, 6), pady=7)
+        v_def_age = tk.StringVar(master=win, value=str(cfg.get("sensor_default_max_age", 30)))
+        tk.Entry(g_freq, textvariable=v_def_age, bg=APPLE_ELEV, fg=APPLE_TEXT, insertbackground=APPLE_TEXT, relief="flat", width=6, font=(MONO_FONT, 10)).pack(side="left", padx=4, pady=6)
+
         s_btns = tk.Frame(tab_sens, bg=APPLE_BG)
-        s_btns.pack(fill="x", padx=10, pady=(2, 4))
+        s_btns.pack(fill="x", padx=12, pady=(0, 6))
 
         ui_sensor_vars: dict[str, tk.BooleanVar] = {}
         ha_sensor_vars: dict[str, tk.BooleanVar] = {}
+        age_sensor_vars: dict[str, tk.StringVar] = {}
+        fast_sensor_vars: dict[str, tk.BooleanVar] = {}
+        delta_sensor_vars: dict[str, tk.StringVar] = {}
         sensor_val_labels: dict[str, tk.Label] = {}
         probe_cache: dict[str, SensorProbeItem] = {}
 
+        def _apply_global_age_to_all():
+            val = v_def_age.get().strip() or "30"
+            for sv in age_sensor_vars.values():
+                sv.set(val)
+            status_lbl.config(text=f"Ustawiono interwał {val}s dla wszystkich czujników (kliknij Zastosuj).", fg=APPLE_CYAN)
+
+        make_apple_btn(g_freq, "Zastosuj do wszystkich", _apply_global_age_to_all, bg=APPLE_ELEV, fg=APPLE_CYAN, font=(UI_FONT_SEMI, 8), padx=8, pady=3).pack(side="left", padx=6)
+
         sc_frame = tk.Frame(tab_sens, bg=APPLE_CARD, highlightthickness=1, highlightbackground=APPLE_BORDER)
-        sc_frame.pack(fill="both", expand=True, padx=10, pady=(0, 6))
+        sc_frame.pack(fill="both", expand=True, padx=12, pady=(0, 6))
         hdr_s = tk.Frame(sc_frame, bg=APPLE_ELEV)
         hdr_s.pack(fill="x")
-        tk.Label(hdr_s, text="Parametr", fg=APPLE_SUB, bg=APPLE_ELEV, font=(UI_FONT_SEMI, 8), width=22, anchor="w").pack(side="left", padx=(8, 0), pady=3)
-        tk.Label(hdr_s, text="👁 W apce", fg=APPLE_CYAN, bg=APPLE_ELEV, font=(UI_FONT_SEMI, 8), width=9).pack(side="left")
-        tk.Label(hdr_s, text="📡 Do HA", fg=APPLE_GREEN, bg=APPLE_ELEV, font=(UI_FONT_SEMI, 8), width=9).pack(side="left")
-        tk.Label(hdr_s, text="Odczyt", fg=APPLE_SUB, bg=APPLE_ELEV, font=(UI_FONT_SEMI, 8), anchor="w").pack(side="left", padx=6)
+        tk.Label(hdr_s, text="Parametr", fg=APPLE_SUB, bg=APPLE_ELEV, font=(UI_FONT_SEMI, 9), width=20, anchor="w").pack(side="left", padx=(8, 0), pady=5)
+        tk.Label(hdr_s, text="👁 Apka", fg=APPLE_CYAN, bg=APPLE_ELEV, font=(UI_FONT_SEMI, 9), width=7).pack(side="left")
+        tk.Label(hdr_s, text="📡 HA", fg=APPLE_GREEN, bg=APPLE_ELEV, font=(UI_FONT_SEMI, 9), width=7).pack(side="left")
+        tk.Label(hdr_s, text="Co ile [s]", fg=APPLE_SUB, bg=APPLE_ELEV, font=(UI_FONT_SEMI, 9), width=8).pack(side="left")
+        tk.Label(hdr_s, text="⚡ Szybka", fg=APPLE_AMBER, bg=APPLE_ELEV, font=(UI_FONT_SEMI, 9), width=8).pack(side="left")
+        tk.Label(hdr_s, text="Δ Próg", fg=APPLE_SUB, bg=APPLE_ELEV, font=(UI_FONT_SEMI, 9), width=7).pack(side="left")
+        tk.Label(hdr_s, text="Odczyt", fg=APPLE_SUB, bg=APPLE_ELEV, font=(UI_FONT_SEMI, 9), anchor="w").pack(side="left", padx=6)
 
-        canvas = tk.Canvas(sc_frame, bg=APPLE_CARD, highlightthickness=0, height=280)
+        canvas = tk.Canvas(sc_frame, bg=APPLE_CARD, highlightthickness=0, height=340)
         sb = ttk.Scrollbar(sc_frame, orient="vertical", command=canvas.yview)
         inner = tk.Frame(canvas, bg=APPLE_CARD)
         inner.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
@@ -974,19 +1089,49 @@ class UiController:
 
         enabled_cfg = cfg.get("enabled_sensors", {})
         ui_cfg = cfg.get("ui_sensors", enabled_cfg)
+        ov_cfg = cfg.get("sensor_overrides", {}) or {}
         for spec in SENSOR_CATALOG:
+            ov = ov_cfg.get(spec.id, {}) if isinstance(ov_cfg, dict) else {}
             v_ui = tk.BooleanVar(master=win, value=bool(ui_cfg.get(spec.id, spec.default_enabled)))
             v_ha = tk.BooleanVar(master=win, value=bool(enabled_cfg.get(spec.id, spec.default_enabled)))
+            v_age = tk.StringVar(master=win, value=str(int(ov.get("max_age", spec.max_age))))
+            v_fast = tk.BooleanVar(master=win, value=bool(ov.get("fast_change", True)))
+            raw_d = ov.get("delta", spec.delta)
+            v_delta = tk.StringVar(master=win, value="" if raw_d is None else str(raw_d))
             ui_sensor_vars[spec.id] = v_ui
             ha_sensor_vars[spec.id] = v_ha
+            age_sensor_vars[spec.id] = v_age
+            fast_sensor_vars[spec.id] = v_fast
+            delta_sensor_vars[spec.id] = v_delta
             row = tk.Frame(inner, bg=APPLE_CARD)
-            row.pack(fill="x", padx=6, pady=1)
-            tk.Label(row, text=spec.name, fg=APPLE_TEXT, bg=APPLE_CARD, font=(UI_FONT, f_body - 1), width=22, anchor="w").pack(side="left")
-            tk.Checkbutton(row, variable=v_ui, bg=APPLE_CARD, fg=APPLE_CYAN, selectcolor=APPLE_ELEV, activebackground=APPLE_CARD, width=6).pack(side="left")
-            tk.Checkbutton(row, variable=v_ha, bg=APPLE_CARD, fg=APPLE_GREEN, selectcolor=APPLE_ELEV, activebackground=APPLE_CARD, width=6).pack(side="left")
+            row.pack(fill="x", padx=6, pady=2)
+            tk.Label(row, text=spec.name, fg=APPLE_TEXT, bg=APPLE_CARD, font=(UI_FONT, f_body - 1), width=20, anchor="w").pack(side="left")
+            tk.Checkbutton(row, variable=v_ui, bg=APPLE_CARD, fg=APPLE_CYAN, selectcolor=APPLE_ELEV, activebackground=APPLE_CARD, width=5).pack(side="left")
+            tk.Checkbutton(row, variable=v_ha, bg=APPLE_CARD, fg=APPLE_GREEN, selectcolor=APPLE_ELEV, activebackground=APPLE_CARD, width=5).pack(side="left")
+            tk.Entry(row, textvariable=v_age, bg=APPLE_ELEV, fg=APPLE_TEXT, insertbackground=APPLE_TEXT, relief="flat", width=6, font=(MONO_FONT, 9), justify="center").pack(side="left", padx=6)
+            tk.Checkbutton(row, variable=v_fast, bg=APPLE_CARD, fg=APPLE_AMBER, selectcolor=APPLE_ELEV, activebackground=APPLE_CARD, width=5).pack(side="left", padx=4)
+            tk.Entry(row, textvariable=v_delta, bg=APPLE_ELEV, fg=APPLE_TEXT, insertbackground=APPLE_TEXT, relief="flat", width=6, font=(MONO_FONT, 9), justify="center").pack(side="left", padx=4)
             vlbl = tk.Label(row, text="—", fg=APPLE_SUB, bg=APPLE_CARD, font=(MONO_FONT, f_body - 1), anchor="w")
-            vlbl.pack(side="left", fill="x", expand=True, padx=4)
+            vlbl.pack(side="left", fill="x", expand=True, padx=6)
             sensor_val_labels[spec.id] = vlbl
+
+        def _collect_sensor_overrides() -> dict:
+            out: dict = {}
+            for spec in SENSOR_CATALOG:
+                try:
+                    ma = max(1, int(float(age_sensor_vars[spec.id].get().strip() or spec.max_age)))
+                except Exception:
+                    ma = int(spec.max_age)
+                fc = bool(fast_sensor_vars[spec.id].get())
+                ds = delta_sensor_vars[spec.id].get().strip()
+                dv = None
+                if ds:
+                    try:
+                        dv = float(ds.replace(",", "."))
+                    except Exception:
+                        dv = spec.delta
+                out[spec.id] = {"max_age": ma, "fast_change": fc, "delta": dv}
+            return out
 
         def _run_probe():
             status_lbl.config(text="Skanowanie dostępnych parametrów sprzętowych...", fg=APPLE_CYAN)
@@ -1033,11 +1178,20 @@ class UiController:
         def _apply_sensors_live():
             new_ha = {sid: bool(v.get()) for sid, v in ha_sensor_vars.items()}
             new_ui = {sid: bool(v.get()) for sid, v in ui_sensor_vars.items()}
+            new_ov = _collect_sensor_overrides()
+            try:
+                def_age = max(1, int(float(v_def_age.get().strip() or "30")))
+            except Exception:
+                def_age = 30
             self.cfg["enabled_sensors"] = new_ha
             self.cfg["ui_sensors"] = new_ui
+            self.cfg["sensor_default_max_age"] = def_age
+            self.cfg["sensor_overrides"] = new_ov
             disk = load_config(self._config_path)
             disk["enabled_sensors"] = new_ha
             disk["ui_sensors"] = new_ui
+            disk["sensor_default_max_age"] = def_age
+            disk["sensor_overrides"] = new_ov
             save_config(disk, self._config_path)
             combined = {sid: (new_ha.get(sid, False) or new_ui.get(sid, False)) for sid in new_ha}
             self.backend.configure_hardware_sensors(combined)
@@ -1348,7 +1502,7 @@ class UiController:
         # ================================================================
         vcard = tk.Frame(tab_audio, bg=APPLE_CARD, highlightthickness=1, highlightbackground=APPLE_BORDER)
         vcard.pack(fill="x", padx=10, pady=(8, 6))
-        tk.Label(vcard, text="🎙 WEJŚCIE / WYJŚCIE AUDIO DLA HOME ASYSTENTA", fg=APPLE_CYAN, bg=APPLE_CARD, font=(UI_FONT_SEMI, 8)).pack(anchor="w", padx=10, pady=(6, 4))
+        tk.Label(vcard, text="🎙 WEJŚCIE / WYJŚCIE AUDIO DLA HOME ASYSTENTA", fg=APPLE_CYAN, bg=APPLE_CARD, font=(UI_FONT_SEMI, 10, "bold")).pack(anchor="w", padx=12, pady=(10, 6))
 
         v_tts_en = tk.BooleanVar(master=win, value=bool(cfg.get("voice_tts_enabled", False)))
         v_ast_en = tk.BooleanVar(master=win, value=bool(cfg.get("voice_assist_enabled", False)))
@@ -1357,8 +1511,8 @@ class UiController:
         v_pipe_name = tk.StringVar(master=win, value=str(cfg.get("voice_pipeline_name", "") or ""))
         v_pipe_id = {"id": str(cfg.get("voice_pipeline_id", "") or "")}
 
-        tk.Checkbutton(vcard, text="Pozwól Home Assistantowi odtwarzać komunikaty głosowe (TTS) na tym PC", variable=v_tts_en, bg=APPLE_CARD, fg=APPLE_TEXT, selectcolor=APPLE_ELEV, activebackground=APPLE_CARD, font=(UI_FONT, 8)).pack(anchor="w", padx=10)
-        tk.Checkbutton(vcard, text="Włącz mikrofon dla Asystenta HA (PPM na ikonie w zasobniku = nasłuchuj)", variable=v_ast_en, bg=APPLE_CARD, fg=APPLE_TEXT, selectcolor=APPLE_ELEV, activebackground=APPLE_CARD, font=(UI_FONT, 8)).pack(anchor="w", padx=10, pady=(0, 4))
+        tk.Checkbutton(vcard, text="Pozwól Home Assistantowi odtwarzać komunikaty głosowe (TTS) na tym PC", variable=v_tts_en, bg=APPLE_CARD, fg=APPLE_TEXT, selectcolor=APPLE_ELEV, activebackground=APPLE_CARD, font=(UI_FONT, 10)).pack(anchor="w", padx=12, pady=2)
+        tk.Checkbutton(vcard, text="Włącz mikrofon dla Asystenta HA (PPM na ikonie w zasobniku = nasłuchuj)", variable=v_ast_en, bg=APPLE_CARD, fg=APPLE_TEXT, selectcolor=APPLE_ELEV, activebackground=APPLE_CARD, font=(UI_FONT, 10)).pack(anchor="w", padx=12, pady=(2, 8))
 
         out_map: dict[str, str] = {}
         in_map: dict[str, str] = {}
@@ -1366,10 +1520,10 @@ class UiController:
 
         # Output dropdown with built-in "↻ Odśwież listę"
         r_out = tk.Frame(vcard, bg=APPLE_CARD)
-        r_out.pack(fill="x", padx=10, pady=2)
-        tk.Label(r_out, text="Wyjście:", fg=APPLE_SUB, bg=APPLE_CARD, font=(UI_FONT, 8), width=10, anchor="w").pack(side="left")
-        out_cb = ttk.Combobox(r_out, textvariable=v_out_dev, width=36)
-        out_cb.pack(side="left", padx=(0, 6))
+        r_out.pack(fill="x", padx=12, pady=4)
+        tk.Label(r_out, text="Wyjście:", fg=APPLE_SUB, bg=APPLE_CARD, font=(UI_FONT, 10), width=11, anchor="w").pack(side="left")
+        out_cb = ttk.Combobox(r_out, textvariable=v_out_dev, width=48, font=(UI_FONT, 9))
+        out_cb.pack(side="left", padx=(0, 8))
 
         def _refresh_outputs():
             devs = list_audio_devices(is_input=False)
@@ -1401,10 +1555,10 @@ class UiController:
 
         # Input mic dropdown + live VU-meter
         r_in = tk.Frame(vcard, bg=APPLE_CARD)
-        r_in.pack(fill="x", padx=10, pady=2)
-        tk.Label(r_in, text="Mikrofon:", fg=APPLE_SUB, bg=APPLE_CARD, font=(UI_FONT, 8), width=10, anchor="w").pack(side="left")
-        in_cb = ttk.Combobox(r_in, textvariable=v_in_dev, width=36)
-        in_cb.pack(side="left", padx=(0, 6))
+        r_in.pack(fill="x", padx=12, pady=4)
+        tk.Label(r_in, text="Mikrofon:", fg=APPLE_SUB, bg=APPLE_CARD, font=(UI_FONT, 10), width=11, anchor="w").pack(side="left")
+        in_cb = ttk.Combobox(r_in, textvariable=v_in_dev, width=48, font=(UI_FONT, 9))
+        in_cb.pack(side="left", padx=(0, 8))
 
         def _refresh_inputs():
             devs = list_audio_devices(is_input=True)
@@ -1629,6 +1783,8 @@ class UiController:
                     "voice_pipeline_name": v_pipe_name.get().strip(),
                     "enabled_sensors": {sid: bool(v.get()) for sid, v in ha_sensor_vars.items()},
                     "ui_sensors": {sid: bool(v.get()) for sid, v in ui_sensor_vars.items()},
+                    "sensor_default_max_age": max(1, int(float(v_def_age.get().strip() or "30"))),
+                    "sensor_overrides": _collect_sensor_overrides(),
                 }
             )
             save_config(new_cfg, self._config_path)
@@ -1636,8 +1792,8 @@ class UiController:
             on_close()
             threading.Thread(target=self._on_restart, daemon=True).start()
 
-        make_apple_btn(brow, "Zapisz i uruchom ponownie", on_save, bg=APPLE_GREEN, fg="#FFFFFF", padx=12, pady=6).pack(side="left", expand=True, fill="x", padx=(0, 6))
-        make_apple_btn(brow, "Anuluj", on_close, bg=APPLE_CARD, padx=14, pady=6).pack(side="right")
+        make_apple_btn(brow, "Zapisz i uruchom ponownie", on_save, bg=APPLE_GREEN, fg="#FFFFFF", font=(UI_FONT_SEMI, 10), padx=14, pady=8).pack(side="left", expand=True, fill="x", padx=(0, 8))
+        make_apple_btn(brow, "Anuluj", on_close, bg=APPLE_CARD, font=(UI_FONT_SEMI, 10), padx=16, pady=8).pack(side="right")
 
         win.protocol("WM_DELETE_WINDOW", on_close)
         win.bind("<Escape>", lambda _e: on_close())
@@ -1646,7 +1802,8 @@ class UiController:
                 nb.select(initial_tab)
             except Exception:
                 pass
-        win.geometry("760x660")
+        win.geometry("940x760")
+        win.minsize(820, 640)
         win.after(40, win.focus_force)
 
     # ------------------------------------------------------------------

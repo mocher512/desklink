@@ -842,6 +842,8 @@ class HyperHDRManager:
         ok = False
         if mode_clean == "Ekran (Ambilight)":
             ok = self._client.clear(priority=50)
+            # Disable VIDEOGRABBER (e.g. laptop webcam at priority 240) so SYSTEMGRABBER (245) wins!
+            self._client.set_component("VIDEOGRABBER", False)
             self._client.set_component("GRABBER", True)
             self._client.set_component("SYSTEMGRABBER", True)
             self.state["ambilight_grabber"] = True
@@ -912,6 +914,9 @@ class HyperHDRManager:
     def set_grabber(self, on: bool) -> bool:
         if not self.enabled:
             return False
+        if on:
+            self._client.clear(priority=50)
+            self._client.set_component("VIDEOGRABBER", False)
         ok = self._client.set_component("GRABBER", on) or self._client.set_component("SYSTEMGRABBER", on)
         if ok:
             self.state["ambilight_grabber"] = bool(on)

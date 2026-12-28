@@ -55,7 +55,10 @@ def list_audio_devices(is_input: bool = False) -> list[AudioDevice]:
         if pactl:
             kind = "sources" if is_input else "sinks"
             try:
-                r = subprocess.run([pactl, "list", kind], capture_output=True, text=True, timeout=2.5, check=False)
+                env = os.environ.copy()
+                env["LC_ALL"] = "C"
+                env["LANG"] = "C"
+                r = subprocess.run([pactl, "list", kind], capture_output=True, text=True, timeout=2.5, check=False, env=env)
                 cur_name = ""
                 cur_desc = ""
                 for line in r.stdout.splitlines():

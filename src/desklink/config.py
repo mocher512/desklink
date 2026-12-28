@@ -117,6 +117,9 @@ def default_config() -> dict[str, Any]:
         # Dual sensor control: ui_sensors (local app preview) vs enabled_sensors (sent to HA)
         "enabled_sensors": dict(default_sens),
         "ui_sensors": dict(default_sens),
+        # Per-sensor polling/reporting overrides: {sid: {max_age: int, fast_change: bool, delta: float}}
+        "sensor_default_max_age": 30,
+        "sensor_overrides": {},
     }
 
 

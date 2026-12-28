@@ -591,12 +591,27 @@ class MqttAgent:
                     for spec in SENSOR_CATALOG
                 }
 
+                overrides = self.cfg.get("sensor_overrides", {}) or {}
+                default_max_age = self.cfg.get("sensor_default_max_age")
+
                 def pub_sensor(sid: str, val: Any) -> None:
                     if val is None or not ha_enabled or not enabled_map.get(sid, False):
                         return
                     spec = SENSOR_BY_ID[sid]
+                    ov = overrides.get(sid) if isinstance(overrides, dict) else None
+                    ov = ov if isinstance(ov, dict) else {}
+                    max_age = float(ov.get("max_age", default_max_age if default_max_age is not None else spec.max_age))
+                    fast_change = bool(ov.get("fast_change", True))
+                    if fast_change:
+                        raw_delta = ov.get("delta", spec.delta)
+                        delta = float(raw_delta) if raw_delta is not None else None
+                        active_min = spec.active_min
+                    else:
+                        # Suppress fast-change triggers: send only on max_age heartbeat
+                        delta = 1e12
+                        active_min = None
                     self.smart.publish_if_needed(
-                        sid, val, delta=spec.delta, active_min=spec.active_min, max_age=spec.max_age, now=now
+                        sid, val, delta=delta, active_min=active_min, max_age=max_age, now=now
                     )
 
                 # Audio
