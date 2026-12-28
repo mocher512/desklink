@@ -855,42 +855,73 @@ class UiController:
             py = max(w_top + 10, min(w_bottom - ph - 10, w_bottom - ph - 10))
             root.geometry(f"{pw}x{ph}+{px}+{py}")
         else:
-            # Linux multi-monitor aware positioning (always anchor to primary (*) taskbar monitor on Wayland!)
+            # Linux multi-monitor aware positioning: anchor to the EXACT monitor where the tray icon was clicked!
             mon_x, mon_y = 0, 0
             mon_w, mon_h = root.winfo_screenwidth(), root.winfo_screenheight()
-            is_wayland = bool(os.environ.get("WAYLAND_DISPLAY"))
+            click_pt = None
             try:
-                cur_x, cur_y = root.winfo_pointerxy()
+                from desklink.ui.linux_sni import get_last_sni_click
+                click_pt = get_last_sni_click()
             except Exception:
-                cur_x, cur_y = 0, 0
+                pass
+            if click_pt is None and not os.environ.get("WAYLAND_DISPLAY"):
+                try:
+                    cx0, cy0 = root.winfo_pointerxy()
+                    if cx0 > 0 or cy0 > 0:
+                        click_pt = (cx0, cy0)
+                except Exception:
+                    pass
             try:
                 xr = shutil.which("xrandr")
+                mons_by_name: dict[str, tuple[int, int, int, int]] = {}
+                mons_geo: list[tuple[str, int, int, int, int, bool]] = []
                 if xr:
                     out = subprocess.run([xr, "--listmonitors"], capture_output=True, text=True, timeout=1.5, check=False).stdout
-                    mons_geo: list[tuple[int, int, int, int, bool]] = []
                     for line in out.splitlines():
-                        m = re.search(r"(\d+)/\d+x(\d+)/\d+\+(-?\d+)\+(-?\d+)", line)
+                        m = re.search(r"(\d+)/\d+x(\d+)/\d+\+(-?\d+)\+(-?\d+)\s+(\S+)", line)
                         if m:
-                            mw, mh, mx, my = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))
+                            mw, mh, mx, my, mname = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4)), m.group(5)
                             is_prim = "*" in line.split()[1] if len(line.split()) > 1 else False
-                            mons_geo.append((mx, my, mw, mh, is_prim))
-                    chosen = None
-                    # On X11 (not Wayland), trust non-zero cursor coordinates; on Wayland XWayland returns stale (0,0),
-                    # so ALWAYS prefer the primary (*) monitor where the KDE/GNOME taskbar lives!
-                    if not is_wayland and (cur_x > 0 or cur_y > 0):
-                        for mx, my, mw, mh, is_prim in mons_geo:
-                            if mx <= cur_x < mx + mw and my <= cur_y < my + mh:
-                                chosen = (mx, my, mw, mh)
-                                break
-                    if chosen is None:
-                        for mx, my, mw, mh, is_prim in mons_geo:
-                            if is_prim:
-                                chosen = (mx, my, mw, mh)
-                                break
-                    if chosen is None and mons_geo:
-                        chosen = mons_geo[0][:4]
-                    if chosen is not None:
-                        mon_x, mon_y, mon_w, mon_h = chosen
+                            mons_by_name[mname] = (mx, my, mw, mh)
+                            mons_geo.append((mname, mx, my, mw, mh, is_prim))
+
+                chosen = None
+                # 1. On KDE Wayland, D-Bus Activate(x,y) is in kscreen logical coords -> map output name to xrandr coords!
+                if click_pt is not None and mons_by_name and shutil.which("kscreen-doctor"):
+                    cx, cy = click_pt
+                    ks_out = subprocess.run(
+                        ["kscreen-doctor", "-o"], capture_output=True, text=True, timeout=1.5, check=False
+                    ).stdout
+                    ks_clean = re.sub(r"\x1b\[[0-9;]*[mK]", "", ks_out)
+                    cur_out = None
+                    for line in ks_clean.splitlines():
+                        mo = re.match(r"Output:\s+\d+\s+(\S+)", line.strip())
+                        if mo:
+                            cur_out = mo.group(1)
+                        elif cur_out:
+                            mg = re.search(r"Geometry:\s*(-?\d+),(-?\d+)\s+(\d+)x(\d+)", line)
+                            if mg:
+                                gx, gy, gw, gh = int(mg.group(1)), int(mg.group(2)), int(mg.group(3)), int(mg.group(4))
+                                if gx <= cx < gx + gw and gy <= cy < gy + gh and cur_out in mons_by_name:
+                                    chosen = mons_by_name[cur_out]
+                                    break
+                # 2. Direct coordinate match in xrandr (X11 or unscaled Wayland)
+                if chosen is None and click_pt is not None:
+                    cx, cy = click_pt
+                    for _mname, mx, my, mw, mh, _is_prim in mons_geo:
+                        if mx <= cx < mx + mw and my <= cy < my + mh:
+                            chosen = (mx, my, mw, mh)
+                            break
+                # 3. Fallback to primary (*) monitor
+                if chosen is None:
+                    for _mname, mx, my, mw, mh, is_prim in mons_geo:
+                        if is_prim:
+                            chosen = (mx, my, mw, mh)
+                            break
+                if chosen is None and mons_geo:
+                    chosen = mons_geo[0][1:5]
+                if chosen is not None:
+                    mon_x, mon_y, mon_w, mon_h = chosen
             except Exception:
                 pass
             px = max(mon_x + 12, min(mon_x + mon_w - pw - 14, mon_x + mon_w - pw - 16))
