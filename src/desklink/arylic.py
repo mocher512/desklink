@@ -123,52 +123,69 @@ class ArylicBridge:
         return (False, msg)
 
     def _setup_linux_pipewire_sink(self) -> tuple[bool, str]:
-        """Write persistent PipeWire loopback config AND load virtual sink immediately via pactl."""
+        """Write persistent PipeWire bit-perfect null-sink (0 dBFS monitor) + pw-link to physical DAC."""
         phys = str(self.cfg.get("arylic_physical_device") or "").strip()
         conf_dir = Path.home() / ".config" / "pipewire" / "pipewire.conf.d"
         conf_path = conf_dir / "25-desklink-arylic-bridge.conf"
         try:
             conf_dir.mkdir(parents=True, exist_ok=True)
-            target_line = f'node.target = "{phys}"' if phys else "# auto default sink"
+            # IMPORTANT: support.null-audio-sink with monitor.channel-volumes = false ensures
+            # the OS volume slider NEVER attenuates PCM digitally — physical USB DAC always
+            # receives pure 0 dBFS audio while DeskLink syncs the slider 1:1 to Arylic hardware!
             conf_path.write_text(
-                f"""context.modules = [
-  {{
-    name = libpipewire-module-loopback
-    args = {{
-      node.description = "{VIRTUAL_SINK_DESC}"
-      capture.props = {{
-        node.name = "{VIRTUAL_SINK_NAME}"
-        media.class = "Audio/Sink"
-        audio.position = [ FL FR ]
-      }}
-      playback.props = {{
-        node.name = "{VIRTUAL_SINK_NAME}_out"
-        {target_line}
-        monitor.channel-volumes = false
-        stream.dont-remix = true
-      }}
+                f"""context.objects = [
+    {{   factory = adapter
+        args = {{
+            factory.name            = support.null-audio-sink
+            node.name               = "{VIRTUAL_SINK_NAME}"
+            node.description        = "{VIRTUAL_SINK_DESC}"
+            media.class             = "Audio/Sink"
+            object.linger           = true
+            node.virtual            = false
+            device.icon-name        = "audio-speakers"
+            audio.position          = [ FL FR ]
+            monitor.channel-volumes = false
+            monitor.passthrough     = true
+        }}
     }}
-  }}
 ]
 """,
                 encoding="utf-8",
             )
-            # Load ad-hoc if not already present (no reboot needed!)
             pactl = shutil.which("pactl")
             if pactl:
-                sinks = subprocess.run([pactl, "list", "short", "sinks"], capture_output=True, text=True, timeout=2, check=False).stdout
-                if VIRTUAL_SINK_NAME not in sinks:
-                    # Try loading null-sink + loopback ad-hoc OR restart pipewire cleanly
-                    subprocess.run(["systemctl", "--user", "restart", "pipewire", "wireplumber"], timeout=5, check=False)
-                    time.sleep(1.2)
+                subprocess.run(["systemctl", "--user", "restart", "pipewire", "wireplumber"], timeout=5, check=False)
+                time.sleep(1.5)
                 if phys:
                     subprocess.run([pactl, "set-sink-volume", phys, "100%"], timeout=2, check=False)
+                    subprocess.run([pactl, "set-sink-mute", phys, "0"], timeout=2, check=False)
                 subprocess.run([pactl, "set-default-sink", VIRTUAL_SINK_NAME], timeout=2, check=False)
+            self._ensure_linux_pw_links()
             ok, msg = self.test_connection()
-            return (True, f"Utworzono wirtualne wyjście '{VIRTUAL_SINK_DESC}' (100% PCM). {msg}")
+            return (True, f"Utworzono wirtualne wyjście '{VIRTUAL_SINK_DESC}' (0 dBFS / 100% PCM). {msg}")
         except Exception as ex:
             log.error("PipeWire virtual sink setup failed: %s", ex)
             return (False, f"Błąd konfiguracji PipeWire: {ex}")
+
+    def _ensure_linux_pw_links(self) -> None:
+        """Ensure monitor_FL/FR of virtual sink are linked directly to physical USB DAC at 0 dBFS."""
+        if sys.platform == "win32":
+            return
+        phys = str(self.cfg.get("arylic_physical_device") or "").strip()
+        pw_link = shutil.which("pw-link")
+        if not phys or not pw_link:
+            return
+        try:
+            subprocess.run(
+                [pw_link, f"{VIRTUAL_SINK_NAME}:monitor_FL", f"{phys}:playback_FL"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5, check=False,
+            )
+            subprocess.run(
+                [pw_link, f"{VIRTUAL_SINK_NAME}:monitor_FR", f"{phys}:playback_FR"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5, check=False,
+            )
+        except Exception:
+            pass
 
     def set_volume(self, pct: int) -> bool:
         if not self.enabled:
@@ -237,8 +254,12 @@ class ArylicBridge:
         self._stop.set()
 
     def _sync_loop(self) -> None:
+        tick = 0
         while not self._stop.is_set():
             if self.enabled:
+                if tick % 4 == 0:
+                    self._ensure_linux_pw_links()
+                tick += 1
                 # 1) Check if OS virtual sink slider changed (Linux)
                 os_vol = self._get_linux_virtual_sink_vol()
                 if os_vol is not None and self._last_os_vol is not None and os_vol != self._last_os_vol:
