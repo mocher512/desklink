@@ -44,11 +44,15 @@ def get_vendor_dir() -> Path:
 
 
 def default_config() -> dict[str, Any]:
+    default_sens = default_enabled_sensors()
     return {
+        "ha_enabled": True,  # False -> 100% standalone mode (no MQTT, no red HA error!)
         "host": "192.168.1.70",
         "port": 1883,
         "user": "",
         "password": "",
+        "ha_url": "",  # Optional http://192.168.1.70:8123 for HA Assist WebSocket
+        "ha_token": "",  # Optional Long-Lived Access Token for HA Assist
         "device_name": socket.gethostname(),
         "mqtt_namespace": "auto",  # "auto" -> "winlink" on Windows, "desklink" on Linux
         "poll_interval": 1,
@@ -57,6 +61,7 @@ def default_config() -> dict[str, Any]:
         "remote_input": True,
         "remote_port": 8765,
         "notifications_enabled": True,
+        "notifications_muted": False,
         "notification_sounds": True,
         "ambilight_enabled": False,
         "ambilight_port": 8090,
@@ -66,9 +71,13 @@ def default_config() -> dict[str, Any]:
         "ambilight_mode": "Ekran (Ambilight)",
         "ambilight_transport": "webui",  # "usb" (Adalight COM/tty), "ip" (WLED IP), or "webui" (manual)
         "ambilight_usb_port": "",
-        "ambilight_usb_baudrate": 115200,
+        "ambilight_usb_baudrate": 230400,
         "ambilight_wled_ip": "",
-        "ambilight_led_count": 60,
+        "ambilight_fps": 30,
+        "wled_bri_multiplier": 1.0,
+        "wled_bri_offset": 0,
+        "wled_bri_min": 5,
+        "wled_bri_max": 100,
         "bri_ext_offset": 0,
         "bri_ext_multiplier": 1.0,
         "bri_ext_min": 0,
@@ -78,9 +87,36 @@ def default_config() -> dict[str, Any]:
         "bri_sys_min": 0,
         "bri_sys_max": 100,
         "sync_laptop_keys": True,
+        "monitor_sync_map": {},  # {monitor_name: bool} — default True when absent
+        "monitor_calibrations": {},  # {monitor_name: {multiplier, offset, min, max}}
+        # Direct TV (LAN / JointSpace — works 100% without HA, optional MQTT sync)
+        "tv_enabled": False,
+        "tv_ip": "",
+        "tv_name": "Telewizor",
+        "tv_user": "",
+        "tv_pass": "",
+        "tv_use_contrast_as_brightness": True,
+        "tv_sync_with_screens": False,
+        "tv_multiplier": 1.0,
+        "tv_offset": 0,
+        "tv_min": 10,
+        "tv_max": 100,
         "tv_mqtt_prefix": "",
-        "tv_name": "TV OLED",
-        "enabled_sensors": default_enabled_sensors(),
+        # Direct Arylic Audio Bridge (100% pass-through + 1:1 LAN volume sync)
+        "arylic_enabled": False,
+        "arylic_ip": "",
+        "arylic_virtual_100": True,
+        "arylic_physical_device": "",
+        # Home Assistant Voice Output (TTS) & Input (Assist mic via RMB on tray)
+        "voice_tts_enabled": False,
+        "voice_assist_enabled": False,
+        "voice_output_device": "",
+        "voice_input_device": "",
+        "voice_pipeline_id": "",
+        "voice_pipeline_name": "",
+        # Dual sensor control: ui_sensors (local app preview) vs enabled_sensors (sent to HA)
+        "enabled_sensors": dict(default_sens),
+        "ui_sensors": dict(default_sens),
     }
 
 
@@ -123,6 +159,14 @@ def load_config(config_path: Path | None = None) -> dict[str, Any]:
             if isinstance(raw, dict):
                 cfg.update(raw)
                 cfg["enabled_sensors"] = _migrate_legacy_sensor_flags(raw)
+                if isinstance(raw.get("ui_sensors"), dict):
+                    ui_s = dict(cfg["enabled_sensors"])
+                    for spec in SENSOR_CATALOG:
+                        if spec.id in raw["ui_sensors"]:
+                            ui_s[spec.id] = bool(raw["ui_sensors"][spec.id])
+                    cfg["ui_sensors"] = ui_s
+                else:
+                    cfg["ui_sensors"] = dict(cfg["enabled_sensors"])
     except Exception as ex:
         log.error("Config load error (%s): %s", path, ex)
     if not str(cfg.get("device_name") or "").strip():

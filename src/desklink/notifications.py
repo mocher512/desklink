@@ -48,11 +48,12 @@ class NotificationManager:
         self.backend = backend
         self._on_popup_banner = on_popup_banner
         self.state["notifications_enabled"] = bool(cfg.get("notifications_enabled", True))
+        self.state["notifications_muted"] = bool(cfg.get("notifications_muted", False))
         self.state["notification_sounds"] = bool(cfg.get("notification_sounds", True))
 
     def handle_notify(self, raw_payload: str) -> bool:
-        if not self.state.get("notifications_enabled", True):
-            log.info("Notification suppressed (notifications_enabled=False)")
+        if not self.state.get("notifications_enabled", True) or self.state.get("notifications_muted", False):
+            log.info("Notification suppressed (enabled=%s, muted=%s)", self.state.get("notifications_enabled"), self.state.get("notifications_muted"))
             return False
         req = parse_notification_payload(raw_payload)
         if not req.message and not req.title:
@@ -71,8 +72,8 @@ class NotificationManager:
         return ok
 
     def handle_play_sound(self, raw_payload: str) -> bool:
-        if not self.state.get("notification_sounds", True):
-            log.info("Sound suppressed (notification_sounds=False)")
+        if not self.state.get("notification_sounds", True) or self.state.get("notifications_muted", False):
+            log.info("Sound suppressed (notification_sounds=%s, muted=%s)", self.state.get("notification_sounds"), self.state.get("notifications_muted"))
             return False
         sound = (raw_payload or "").strip() or "default"
         if sound.startswith("{"):

@@ -63,49 +63,117 @@ def make_tray_image(
     auto_on: bool = False,
     lg32_sync: bool = False,
     ambilight_on: bool = False,
+    *,
+    ha_enabled: bool = True,
+    wled_configured: bool = False,
+    wled_ok: bool = True,
+    wled_screen_mode: bool = False,
+    notif_configured: bool = False,
+    notif_muted: bool = False,
+    arylic_configured: bool = False,
+    arylic_ok: bool = True,
+    tv_configured: bool = False,
+    tv_ok: bool = True,
+    voice_listening: bool = False,
 ) -> Image.Image:
+    """Render 64x64 RGBA tray icon with status border + large, crisp 4-corner badges."""
     size = 64
     img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
-    bg = (22, 22, 24, 255) if connected else (52, 20, 22, 255)
-    if not connected:
-        ring = (255, 69, 58, 255)
-    elif ambilight_on:
-        ring = (191, 90, 242, 255)
-    elif auto_on:
-        ring = (48, 209, 88, 255)
-    elif lg32_sync:
-        ring = (10, 132, 255, 255)
-    else:
-        ring = (255, 159, 10, 255)
 
-    draw.rounded_rectangle([2, 2, size - 3, size - 3], radius=16, fill=bg, outline=ring, width=4)
+    # Special state: active HA Voice Assist listening (RMB)
+    if voice_listening:
+        draw.rounded_rectangle([2, 2, size - 3, size - 3], radius=15, fill=(14, 38, 61, 255), outline=(50, 173, 230, 255), width=5)
+        draw.rounded_rectangle([25, 12, 39, 36], radius=7, fill=(255, 255, 255, 255))
+        draw.arc([18, 18, 46, 42], start=0, end=180, fill=(100, 210, 255, 255), width=4)
+        draw.line([(32, 42), (32, 51)], fill=(100, 210, 255, 255), width=4)
+        draw.line([(23, 51), (41, 51)], fill=(100, 210, 255, 255), width=4)
+        return img
+
+    ha_err = ha_enabled and not connected
+    local_err = (
+        (wled_configured and not wled_ok)
+        or (arylic_configured and not arylic_ok)
+        or (tv_configured and not tv_ok)
+    )
+
+    bg = (52, 20, 22, 255) if ha_err else (22, 22, 24, 255)
+    if ha_err:
+        ring = (255, 69, 58, 255)  # Red: HA enabled but offline
+    elif local_err:
+        ring = (255, 159, 10, 255)  # Orange: HA OK, local device (WLED/Arylic/TV) error
+    else:
+        ring = (48, 209, 88, 255)  # Green: all configured modules OK
+
+    draw.rounded_rectangle([2, 2, size - 3, size - 3], radius=15, fill=bg, outline=ring, width=5)
 
     text = str(max(0, min(100, int(val))))
-    font = _load_font(24 if len(text) == 3 else 32)
+    font = _load_font(22 if len(text) == 3 else 27)
     bbox = draw.textbbox((0, 0), text, font=font)
     tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
     tx = (size - tw) // 2 - bbox[0]
-    ty = (size - th) // 2 - bbox[1] + (6 if (auto_on or lg32_sync) else 0)
-    draw.text((tx, ty), text, fill=(245, 245, 247, 255), font=font)
+    ty = (size - th) // 2 - bbox[1]
+    draw.text((tx, ty), text, fill=(255, 255, 255, 255), font=font)
 
-    # Top-left Ambient lightbulb
-    bulb_fill = (255, 214, 10, 255) if lg32_sync else (72, 72, 74, 255)
-    draw.ellipse([0, 0, 24, 24], fill=(22, 22, 24, 240))
-    draw.ellipse([4, 2, 20, 17], fill=bulb_fill, outline=(22, 22, 24, 255), width=2)
-    draw.rectangle([8, 16, 16, 20], fill=bulb_fill)
-    draw.rounded_rectangle([8, 19, 16, 24], radius=2, fill=(210, 210, 215, 255) if lg32_sync else (99, 99, 102, 255))
-    if lg32_sync:
-        draw.ellipse([9, 6, 15, 12], fill=(255, 248, 200, 255))
+    # TOP-LEFT: WLED / Ambilight lightbulb (only when configured!)
+    if wled_configured:
+        draw.ellipse([0, 0, 24, 24], fill=bg)
+        if not wled_ok:
+            # Gray bulb + red prohibition circle-slash
+            draw.ellipse([5, 3, 19, 17], fill=(99, 99, 102, 255))
+            draw.rectangle([9, 16, 15, 20], fill=(99, 99, 102, 255))
+            draw.ellipse([2, 2, 22, 22], outline=(255, 69, 58, 255), width=3)
+            draw.line([(5, 5), (19, 19)], fill=(255, 69, 58, 255), width=3)
+        elif ambilight_on and wled_screen_mode:
+            # Cyan/sky-blue bulb: tracking screen
+            draw.ellipse([4, 2, 20, 17], fill=(50, 173, 230, 255))
+            draw.ellipse([9, 6, 15, 12], fill=(224, 247, 255, 255))
+            draw.rounded_rectangle([8, 17, 16, 22], radius=2, fill=(210, 210, 215, 255))
+        elif ambilight_on:
+            # Yellow bulb: preset / solid color on
+            draw.ellipse([4, 2, 20, 17], fill=(255, 214, 10, 255))
+            draw.ellipse([9, 6, 15, 12], fill=(255, 248, 200, 255))
+            draw.rounded_rectangle([8, 17, 16, 22], radius=2, fill=(210, 210, 215, 255))
+        else:
+            # Gray bulb: off
+            draw.ellipse([4, 2, 20, 17], fill=(82, 82, 87, 255))
+            draw.rounded_rectangle([8, 17, 16, 22], radius=2, fill=(99, 99, 102, 255))
 
-    # Top-right green dot when Auto-Brightness active
+    # TOP-RIGHT: Auto-brightness green dot
     if auto_on:
-        dot_c = (48, 209, 88, 255) if connected else (100, 210, 255, 255)
-        draw.ellipse([size - 24, 1, size - 2, 23], fill=dot_c, outline=(22, 22, 24, 255), width=3)
+        draw.ellipse([size - 22, 1, size - 2, 21], fill=(48, 209, 88, 255), outline=bg, width=3)
 
-    # Bottom-right red dot when Offline
-    if not connected:
-        draw.ellipse([size - 20, size - 20, size - 2, size - 2], fill=(255, 69, 58, 255), outline=(22, 22, 24, 255), width=3)
+    # BOTTOM-LEFT: Notifications bell (only when configured!)
+    if notif_configured:
+        draw.ellipse([0, size - 24, 24, size], fill=bg)
+        bell_col = (99, 99, 102, 255) if notif_muted else (255, 214, 10, 255)
+        draw.pieslice([5, size - 20, 19, size - 6], start=180, end=360, fill=bell_col)
+        draw.rectangle([5, size - 13, 19, size - 9], fill=bell_col)
+        draw.rectangle([3, size - 10, 21, size - 8], fill=bell_col)
+        draw.ellipse([10, size - 8, 14, size - 4], fill=bell_col)
+        if notif_muted:
+            draw.line([(4, size - 20), (20, size - 4)], fill=(255, 69, 58, 255), width=3)
+
+    # BOTTOM-RIGHT: Arylic speaker OR TV icon (only when configured!)
+    if arylic_configured:
+        draw.ellipse([size - 24, size - 24, size, size], fill=bg)
+        spk_col = (48, 209, 88, 255) if arylic_ok else (99, 99, 102, 255)
+        draw.polygon([(42, 48), (47, 48), (52, 43), (52, 59), (47, 54), (42, 54)], fill=spk_col)
+        if arylic_ok:
+            draw.arc([50, 46, 58, 56], start=300, end=60, fill=spk_col, width=2)
+            draw.arc([52, 43, 62, 59], start=300, end=60, fill=spk_col, width=2)
+        else:
+            draw.line([(42, 42), (60, 60)], fill=(255, 69, 58, 255), width=3)
+    elif tv_configured:
+        draw.ellipse([size - 24, size - 24, size, size], fill=bg)
+        tv_col = (48, 209, 88, 255) if tv_ok else (99, 99, 102, 255)
+        draw.rounded_rectangle([41, 44, 60, 56], radius=2, fill=tv_col)
+        draw.rectangle([43, 46, 58, 54], fill=bg)
+        draw.line([(46, 59), (55, 59)], fill=tv_col, width=2)
+        if not tv_ok:
+            draw.line([(42, 43), (60, 60)], fill=(255, 69, 58, 255), width=3)
+    elif ha_err:
+        draw.ellipse([size - 20, size - 20, size - 2, size - 2], fill=(255, 69, 58, 255), outline=bg, width=3)
 
     return img
 
@@ -122,6 +190,9 @@ class TrayController:
         on_open_settings: Callable[[], None],
         on_open_advanced: Callable[[], None],
         on_quit: Callable[[], None],
+        on_right_click: Optional[Callable[[], None]] = None,
+        tv_ctrl=None,
+        arylic=None,
     ) -> None:
         self.cfg = cfg
         self.state = state
@@ -132,6 +203,9 @@ class TrayController:
         self._on_open_settings = on_open_settings
         self._on_open_advanced = on_open_advanced
         self._on_quit = on_quit
+        self._on_right_click = on_right_click
+        self.tv_ctrl = tv_ctrl
+        self.arylic = arylic
         self._icon = None
         self._sni = None
         self._stop_event = threading.Event()
@@ -207,6 +281,9 @@ class TrayController:
                     t.daemon = True
                     click_state["timer"] = t
                     t.start()
+                return 0
+            if lparam == 0x0205:  # WM_RBUTTONUP -> Assist listen (if enabled) or main Popup
+                threading.Thread(target=self._handle_rmb, daemon=True).start()
                 return 0
             return orig_on_notify(wparam, lparam)
 
@@ -320,24 +397,75 @@ class TrayController:
             pass
 
     def _build_icon_and_tip(self) -> tuple[Image.Image, str]:
-        tv_only = bool((self.cfg.get("tv_mqtt_prefix") or "").strip()) and not self.state["has_laptop"] and not self.state["has_ext"]
+        has_tv = bool(self.tv_ctrl and self.tv_ctrl.has_tv) or bool((self.cfg.get("tv_mqtt_prefix") or "").strip())
+        tv_only = has_tv and not self.state["has_laptop"] and not self.state["has_ext"]
         cal_active = is_brightness_calibration_active(self.brightness.calibration())
         bri = self.state["tv_contrast"] if tv_only else (
             self.state["bri_all"] if (cal_active or not self.state["has_ext"]) else self.state["bri_ext"]
         )
+        ha_en = bool(self.cfg.get("ha_enabled", True))
+        wled_cfg = self.ambilight.enabled
+        wled_ok = bool(self.state.get("wled_ok", True)) if wled_cfg else True
+        wled_screen = self.state.get("ambilight_mode", "Ekran (Ambilight)") == "Ekran (Ambilight)"
+        notif_cfg = bool(self.cfg.get("notifications_enabled", True)) or bool(self.cfg.get("voice_tts_enabled", False))
+        notif_muted = bool(self.state.get("notifications_muted", False))
+        arylic_cfg = bool(self.arylic and self.arylic.enabled)
+        arylic_ok = bool(self.state.get("arylic_ok", True)) if arylic_cfg else True
+        tv_cfg = bool(self.tv_ctrl and self.tv_ctrl.enabled)
+        tv_ok = bool(self.state.get("tv_ok", True)) if tv_cfg else True
+
         img = make_tray_image(
             bri,
             self.state["mqtt_connected"],
             self.state["auto_brightness"],
-            self.state["lg32_sync"],
-            self.state["ambilight_on"] if self.ambilight.enabled else False,
+            False,
+            self.state["ambilight_on"] if wled_cfg else False,
+            ha_enabled=ha_en,
+            wled_configured=wled_cfg,
+            wled_ok=wled_ok,
+            wled_screen_mode=wled_screen,
+            notif_configured=notif_cfg,
+            notif_muted=notif_muted,
+            arylic_configured=arylic_cfg,
+            arylic_ok=arylic_ok,
+            tv_configured=tv_cfg,
+            tv_ok=tv_ok,
+            voice_listening=bool(self.state.get("voice_listening", False)),
         )
-        ha_str = "Online" if self.state["mqtt_connected"] else "OFFLINE"
-        auto_str = "A:WL" if self.state["auto_brightness"] else "A:WYL"
-        sync_str = "S:WL" if self.state["lg32_sync"] else "S:WYL"
+        if sys.platform != "win32":
+            # Rich multi-line icon tooltip for Linux KDE StatusNotifierItem
+            ops = []
+            if ha_en:
+                ops.append(f"🏠 HA: {'Online' if self.state['mqtt_connected'] else 'OFFLINE'}")
+            if wled_cfg:
+                w_st = "BŁĄD" if not wled_ok else ("Ekran" if (self.state["ambilight_on"] and wled_screen) else ("WŁ" if self.state["ambilight_on"] else "WYŁ"))
+                sync_ico = " 🔒" if self.state.get("ambilight_sync_brightness", True) else ""
+                ops.append(f"💡 WLED: {w_st} ({self.state['ambilight_brightness']}%{sync_ico})")
+            if arylic_cfg:
+                ops.append(f"🔊 Arylic: {'Online' if arylic_ok else 'OFFLINE'}")
+            if tv_cfg:
+                ops.append(f"📺 TV: {'Online' if tv_ok else 'OFFLINE'}")
+            if notif_cfg:
+                ops.append("🔕 Powiad.: Wyciszone" if notif_muted else "🔔 Powiad.: WŁ")
+            ops.append(f"☀ Auto: {'WŁ' if self.state['auto_brightness'] else 'WYŁ'}")
+            if self.state.get("keep_awake"):
+                ops.append("☕ Nie usypiaj: WŁ")
+            stats = [
+                f"☀ {bri}%",
+                f"🔊 {self.state['volume']}%",
+                f"⚙ CPU {self.state['cpu']:.0f}%" + (f" ({self.state['cpu_temp']:.0f}°C)" if self.state.get("cpu_temp") is not None else ""),
+                f"▦ RAM {self.state['ram']:.0f}%",
+                f"▣ GPU {self.state['gpu']:.0f}%",
+            ]
+            if self.state.get("power_w") is not None:
+                stats.append(f"⚡ {self.state['power_w']:.1f}W")
+            tip = " · ".join(ops) + "\n" + " · ".join(stats)
+            return img, tip
+        ha_str = ("HA:OK" if self.state["mqtt_connected"] else "HA:OFF") if ha_en else "Lokalny"
+        wled_s = (" LED:OK" if wled_ok else " LED:ERR") if wled_cfg else ""
         tip = (
-            f"DeskLink ({ha_str} | {auto_str} {sync_str}) | Jasn:{bri}% Glos:{self.state['volume']}% | "
-            f"CPU:{self.state['cpu']:.0f}% RAM:{self.state['ram']:.0f}% GPU:{self.state['gpu']:.0f}%"
+            f"DeskLink ({ha_str}{wled_s}) ☀{bri}% 🔊{self.state['volume']}% | "
+            f"⚙{self.state['cpu']:.0f}% ▦{self.state['ram']:.0f}% ▣{self.state['gpu']:.0f}%"
         )
         return img, tip[:124]
 
@@ -348,13 +476,23 @@ class TrayController:
 
     def _handle_linux_scroll(self, delta: int) -> None:
         step = 5 if delta > 0 else -5
-        tv_only = bool((self.cfg.get("tv_mqtt_prefix") or "").strip()) and not self.state["has_laptop"] and not self.state["has_ext"]
+        has_tv = bool(self.tv_ctrl and self.tv_ctrl.has_tv) or bool((self.cfg.get("tv_mqtt_prefix") or "").strip())
+        tv_only = has_tv and not self.state["has_laptop"] and not self.state["has_ext"]
         if tv_only:
             nxt = max(0, min(100, int(self.state["tv_contrast"]) + step))
-            self.mqtt_agent.set_tv_contrast(nxt)
+            if self.tv_ctrl is not None:
+                self.tv_ctrl.set_effective_brightness(nxt)
+            else:
+                self.mqtt_agent.set_tv_contrast(nxt)
         else:
             nxt = max(0, min(100, int(self.state["bri_all"]) + step))
             self.brightness.set_brightness_target("all", nxt)
+
+    def _handle_rmb(self, _x: int = 0, _y: int = 0) -> None:
+        if self._on_right_click is not None:
+            self._on_right_click()
+        else:
+            self._on_open_popup()
 
     def run(self) -> None:
         # On Linux prefer native D-Bus StatusNotifierItem (crisp RGBA icon + native Wayland scroll!)
@@ -386,7 +524,7 @@ class TrayController:
                     on_activate=_on_linux_activate,
                     on_secondary_activate=self._toggle_auto_and_ambient,
                     on_scroll=self._handle_linux_scroll,
-                    on_context_menu=lambda _x, _y: self._on_open_settings(),
+                    on_context_menu=self._handle_rmb,
                 )
                 self._sni.run()
                 return

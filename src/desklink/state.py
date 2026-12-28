@@ -21,6 +21,7 @@ class AppState:
             "volume": 25,
             "muted": False,
             "playing": False,
+            "cpu_freq": None,
             "cpu": 0.0,
             "ram": 0.0,
             "gpu": 0.0,
@@ -31,24 +32,42 @@ class AppState:
             "cpu_temp": None,
             "gpu_temp": None,
             "disk_temp": None,
+            "disk_speed": None,
+            "net_down": None,
+            "net_up": None,
+            "wifi_speed": None,
+            "battery": None,
             "fan_rpm": None,
             "cpu_power": None,
             "power_w": None,
             "ip": None,
             "mqtt_connected": False,
+            "ha_enabled": True,
             "auto_brightness": True,
             "auto_paused": False,
-            "lg32_sync": True,
+            "lg32_sync": False,
             "display_on": True,
             "keep_awake_screen_off": False,
             "keep_awake": False,
             "contrast_ext": None,
+            "monitor_values": {},  # {monitor_name: int}
+            "tv_enabled": False,
+            "tv_ok": False,
             "tv_contrast": 50,
             "tv_brightness": 50,
-            # Notifications
+            "tv_color": 50,
+            "tv_sharpness": 2,
+            # Notifications & Voice
             "notifications_enabled": True,
+            "notifications_muted": False,
             "notification_sounds": True,
-            # Ambilight (HyperHDR sidecar)
+            "voice_listening": False,
+            "voice_ok": False,
+            # Arylic LAN Bridge
+            "arylic_enabled": False,
+            "arylic_ok": False,
+            "arylic_volume": 35,
+            # Ambilight (HyperHDR sidecar + direct WLED)
             "ambilight_running": False,
             "ambilight_on": False,
             "ambilight_grabber": False,
@@ -56,6 +75,7 @@ class AppState:
             "ambilight_sync_brightness": True,
             "ambilight_mode": "Ekran (Ambilight)",
             "ambilight_paused_by_display": False,
+            "wled_ok": False,
         }
 
     def get(self, key: str, default: Any = None) -> Any:

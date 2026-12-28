@@ -222,6 +222,24 @@ class BrightnessController:
             self._on_ui_refresh()
             return all_v, laptop_v, ext_v, self.state["monitors"]
 
+    def _is_mon_synced(self, mon_name: str) -> bool:
+        smap = self.cfg.get("monitor_sync_map")
+        if isinstance(smap, dict) and mon_name in smap:
+            return bool(smap[mon_name])
+        return True
+
+    def _map_for_mon(self, mon: MonitorInfo, pct: int, cal: dict) -> int:
+        cals = self.cfg.get("monitor_calibrations")
+        if isinstance(cals, dict) and isinstance(cals.get(mon.name), dict):
+            mc = cals[mon.name]
+            mul = float(mc.get("multiplier", 1.0) or 1.0)
+            off = int(mc.get("offset", 0) or 0)
+            mn = max(0, min(100, int(mc.get("min", 0) or 0)))
+            mx = max(mn, min(100, int(mc.get("max", 100) or 100)))
+            return max(mn, min(mx, int(round(pct * mul + off))))
+        lap_pct, ext_pct = map_brightness(pct, cal)
+        return lap_pct if mon.is_internal else ext_pct
+
     def set_brightness_target(self, target: str, pct: int | float | str, from_auto: bool = False) -> None:
         val = max(0, min(100, int(round(float(pct)))))
         cal = self.calibration()
@@ -240,37 +258,57 @@ class BrightnessController:
             self.state["has_ext"] = len(ext_mons) > 0
             self.state["ext_name"] = ext_name
             self.state["monitors"] = max(1, len(infos))
+            mvals = dict(self.state.get("monitor_values") or {})
             if target == "all":
-                lap_pct, ext_pct = map_brightness(val, cal)
-                if laptop_mon is not None and self._write_mon(laptop_mon, lap_pct):
-                    self.state["bri_laptop"] = lap_pct
-                ext_ok = False
+                if laptop_mon is not None and self._is_mon_synced(laptop_mon.name):
+                    lap_pct = self._map_for_mon(laptop_mon, val, cal)
+                    if self._write_mon(laptop_mon, lap_pct):
+                        self.state["bri_laptop"] = lap_pct
+                        mvals[laptop_mon.name] = lap_pct
+                ext_written = []
                 for m in ext_mons:
+                    if not self._is_mon_synced(m.name):
+                        continue
+                    ext_pct = self._map_for_mon(m, val, cal)
                     if self._write_mon(m, ext_pct):
-                        ext_ok = True
-                if ext_ok:
-                    self.state["bri_ext"] = ext_pct
+                        mvals[m.name] = ext_pct
+                        ext_written.append(ext_pct)
+                if ext_written:
+                    self.state["bri_ext"] = round(sum(ext_written) / len(ext_written))
                 self.state["bri_all"] = val
             elif target == "laptop" and laptop_mon is not None:
                 if self._write_mon(laptop_mon, val):
                     self.state["bri_laptop"] = val
+                    mvals[laptop_mon.name] = val
                     self.state["bri_all"] = (
                         round((self.state["bri_laptop"] + self.state["bri_ext"]) / 2)
                         if self.state["has_ext"]
                         else val
                     )
             elif target in ("lg", "ext") and ext_mons:
-                ext_ok = False
+                ext_written = []
                 for m in ext_mons:
                     if self._write_mon(m, val):
-                        ext_ok = True
-                if ext_ok:
+                        mvals[m.name] = val
+                        ext_written.append(val)
+                if ext_written:
                     self.state["bri_ext"] = val
                     self.state["bri_all"] = (
                         round((self.state["bri_laptop"] + self.state["bri_ext"]) / 2)
                         if self.state["has_laptop"]
                         else val
                     )
+            else:
+                for m in infos:
+                    if m.name == target:
+                        if self._write_mon(m, val):
+                            mvals[m.name] = val
+                            if m.is_internal:
+                                self.state["bri_laptop"] = val
+                            else:
+                                self.state["bri_ext"] = val
+                        break
+            self.state["monitor_values"] = mvals
 
         self._on_ui_refresh()
         if self.on_brightness_changed is not None:

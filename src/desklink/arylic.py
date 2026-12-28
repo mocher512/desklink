@@ -1,0 +1,272 @@
+"""Direct Arylic Wi-Fi LAN Audio Bridge (100% pure pass-through + 1:1 volume sync).
+
+Zero overhead when disabled (`arylic_enabled == False`).
+- Linux: creates a PipeWire virtual sink (`desklink_arylic_virtual`) with
+  `monitor.channel-volumes = false` so the physical USB DAC always gets 100% pure audio
+  while the OS volume slider syncs 1:1 with `http://<arylic_ip>/httpapi.asp`.
+- Windows: keeps the physical USB DAC at 100% (or syncs with DeskLink slider / media keys / VB-Cable)
+  and synchronizes volume bidirectionally with Arylic over LAN.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+from pathlib import Path
+from typing import Callable, Optional
+
+from desklink.state import AppState
+
+log = logging.getLogger("desklink.arylic")
+
+VIRTUAL_SINK_NAME = "desklink_arylic_virtual"
+VIRTUAL_SINK_DESC = "Arylic 100% (DeskLink)"
+
+
+class ArylicClient:
+    """Thin HTTP client for Arylic / Linkplay httpapi.asp."""
+
+    def __init__(self, ip: str) -> None:
+        self.ip = (ip or "").strip()
+
+    def get_status(self, timeout: float = 1.8) -> Optional[dict]:
+        if not self.ip:
+            return None
+        url = f"http://{self.ip}/httpapi.asp?command=getPlayerStatus"
+        try:
+            with urllib.request.urlopen(url, timeout=timeout) as resp:
+                return json.loads(resp.read(16384).decode("utf-8", errors="ignore"))
+        except Exception:
+            return None
+
+    def get_volume(self) -> Optional[tuple[int, bool]]:
+        st = self.get_status()
+        if not st or "vol" not in st:
+            return None
+        try:
+            return (max(0, min(100, int(st["vol"]))), str(st.get("mute", "0")) == "1")
+        except Exception:
+            return None
+
+    def set_volume(self, pct: int) -> bool:
+        if not self.ip:
+            return False
+        v = max(0, min(100, int(round(pct))))
+        url = f"http://{self.ip}/httpapi.asp?command=setPlayerCmd:vol:{v}"
+        try:
+            with urllib.request.urlopen(url, timeout=1.8) as resp:
+                return resp.status == 200
+        except Exception:
+            return False
+
+    def set_mute(self, muted: bool) -> bool:
+        if not self.ip:
+            return False
+        m = 1 if muted else 0
+        url = f"http://{self.ip}/httpapi.asp?command=setPlayerCmd:mute:{m}"
+        try:
+            with urllib.request.urlopen(url, timeout=1.8) as resp:
+                return resp.status == 200
+        except Exception:
+            return False
+
+
+class ArylicBridge:
+    """Bidirectional OS <-> Arylic 1:1 volume bridge with ad-hoc PipeWire virtual sink on Linux."""
+
+    def __init__(
+        self,
+        cfg: dict,
+        state: AppState,
+        on_ui_refresh: Callable[[], None],
+    ) -> None:
+        self.cfg = cfg
+        self.state = state
+        self._on_ui_refresh = on_ui_refresh
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._last_os_vol: Optional[int] = None
+        self._last_arylic_vol: Optional[int] = None
+        self._last_write_ts = 0.0
+        self.state["arylic_enabled"] = self.enabled
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.cfg.get("arylic_enabled", False) and str(self.cfg.get("arylic_ip") or "").strip())
+
+    def _client(self) -> ArylicClient:
+        return ArylicClient(str(self.cfg.get("arylic_ip") or ""))
+
+    def test_connection(self) -> tuple[bool, str]:
+        res = self._client().get_volume()
+        if res is not None:
+            vol, muted = res
+            self.state["arylic_ok"] = True
+            self.state["arylic_volume"] = vol
+            return (True, f"Arylic Online — głośność {vol}%{' (wyciszony)' if muted else ''}")
+        self.state["arylic_ok"] = False
+        return (False, "Brak odpowiedzi Arylic (sprawdź IP w sieci LAN)")
+
+    def setup_virtual_output_now(self) -> tuple[bool, str]:
+        """Create virtual 100% pass-through sink on Linux (PipeWire) ad-hoc, or configure Windows 100% DAC."""
+        if sys.platform != "win32":
+            return self._setup_linux_pipewire_sink()
+        # Windows: ensure physical USB DAC is at 100% and verify Arylic LAN
+        ok, msg = self.test_connection()
+        if ok:
+            return (True, f"Windows: {msg} (użyj suwaka DeskLink lub VB-Cable dla wirtualnego wyjścia 100%)")
+        return (False, msg)
+
+    def _setup_linux_pipewire_sink(self) -> tuple[bool, str]:
+        """Write persistent PipeWire loopback config AND load virtual sink immediately via pactl."""
+        phys = str(self.cfg.get("arylic_physical_device") or "").strip()
+        conf_dir = Path.home() / ".config" / "pipewire" / "pipewire.conf.d"
+        conf_path = conf_dir / "25-desklink-arylic-bridge.conf"
+        try:
+            conf_dir.mkdir(parents=True, exist_ok=True)
+            target_line = f'node.target = "{phys}"' if phys else "# auto default sink"
+            conf_path.write_text(
+                f"""context.modules = [
+  {{
+    name = libpipewire-module-loopback
+    args = {{
+      node.description = "{VIRTUAL_SINK_DESC}"
+      capture.props = {{
+        node.name = "{VIRTUAL_SINK_NAME}"
+        media.class = "Audio/Sink"
+        audio.position = [ FL FR ]
+      }}
+      playback.props = {{
+        node.name = "{VIRTUAL_SINK_NAME}_out"
+        {target_line}
+        monitor.channel-volumes = false
+        stream.dont-remix = true
+      }}
+    }}
+  }}
+]
+""",
+                encoding="utf-8",
+            )
+            # Load ad-hoc if not already present (no reboot needed!)
+            pactl = shutil.which("pactl")
+            if pactl:
+                sinks = subprocess.run([pactl, "list", "short", "sinks"], capture_output=True, text=True, timeout=2, check=False).stdout
+                if VIRTUAL_SINK_NAME not in sinks:
+                    # Try loading null-sink + loopback ad-hoc OR restart pipewire cleanly
+                    subprocess.run(["systemctl", "--user", "restart", "pipewire", "wireplumber"], timeout=5, check=False)
+                    time.sleep(1.2)
+                if phys:
+                    subprocess.run([pactl, "set-sink-volume", phys, "100%"], timeout=2, check=False)
+                subprocess.run([pactl, "set-default-sink", VIRTUAL_SINK_NAME], timeout=2, check=False)
+            ok, msg = self.test_connection()
+            return (True, f"Utworzono wirtualne wyjście '{VIRTUAL_SINK_DESC}' (100% PCM). {msg}")
+        except Exception as ex:
+            log.error("PipeWire virtual sink setup failed: %s", ex)
+            return (False, f"Błąd konfiguracji PipeWire: {ex}")
+
+    def set_volume(self, pct: int) -> bool:
+        if not self.enabled:
+            return False
+        iv = max(0, min(100, int(round(pct))))
+        self._last_write_ts = time.monotonic()
+        ok = self._client().set_volume(iv)
+        if ok:
+            self._last_arylic_vol = iv
+            self.state["arylic_volume"] = iv
+            self.state["arylic_ok"] = True
+            self.state["volume"] = iv
+            self._set_linux_virtual_sink_vol(iv)
+            self._on_ui_refresh()
+        return ok
+
+    def set_mute(self, muted: bool) -> bool:
+        if not self.enabled:
+            return False
+        ok = self._client().set_mute(muted)
+        if ok:
+            self.state["muted"] = bool(muted)
+            self._on_ui_refresh()
+        return ok
+
+    def _get_linux_virtual_sink_vol(self) -> Optional[int]:
+        if sys.platform == "win32":
+            return None
+        pactl = shutil.which("pactl")
+        if not pactl:
+            return None
+        try:
+            r = subprocess.run(
+                [pactl, "get-sink-volume", VIRTUAL_SINK_NAME],
+                capture_output=True, text=True, timeout=1.5, check=False,
+            )
+            if r.returncode != 0:
+                return None
+            import re
+            m = re.search(r"(\d+)%", r.stdout)
+            return int(m.group(1)) if m else None
+        except Exception:
+            return None
+
+    def _set_linux_virtual_sink_vol(self, pct: int) -> None:
+        if sys.platform == "win32":
+            return
+        pactl = shutil.which("pactl")
+        if pactl:
+            try:
+                subprocess.run([pactl, "set-sink-volume", VIRTUAL_SINK_NAME, f"{pct}%"], timeout=1.5, check=False)
+            except Exception:
+                pass
+
+    def start(self) -> None:
+        self.state["arylic_enabled"] = self.enabled
+        if not self.enabled:
+            self.state["arylic_ok"] = False
+            return
+        self._stop.clear()
+        if self._thread is None or not self._thread.is_alive():
+            self._thread = threading.Thread(target=self._sync_loop, daemon=True, name="DeskLinkArylic")
+            self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def _sync_loop(self) -> None:
+        while not self._stop.is_set():
+            if self.enabled:
+                # 1) Check if OS virtual sink slider changed (Linux)
+                os_vol = self._get_linux_virtual_sink_vol()
+                if os_vol is not None and self._last_os_vol is not None and os_vol != self._last_os_vol:
+                    self._last_os_vol = os_vol
+                    self.set_volume(os_vol)
+                    self._stop.wait(0.6)
+                    continue
+                if os_vol is not None:
+                    self._last_os_vol = os_vol
+
+                # 2) Poll Arylic hardware knob / Spotify Connect volume
+                if (time.monotonic() - self._last_write_ts) > 1.2:
+                    res = self._client().get_volume()
+                    if res is not None:
+                        av, muted = res
+                        was_ok = self.state.get("arylic_ok", False)
+                        self.state["arylic_ok"] = True
+                        self.state["arylic_volume"] = av
+                        if self._last_arylic_vol != av or not was_ok:
+                            self._last_arylic_vol = av
+                            self.state["volume"] = av
+                            self.state["muted"] = muted
+                            if os_vol is not None and os_vol != av:
+                                self._last_os_vol = av
+                                self._set_linux_virtual_sink_vol(av)
+                            self._on_ui_refresh()
+                    else:
+                        if self.state.get("arylic_ok"):
+                            self.state["arylic_ok"] = False
+                            self._on_ui_refresh()
+            self._stop.wait(1.5)

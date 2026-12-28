@@ -245,7 +245,41 @@ def build_hyperhdr_device_config(
     return None
 
 
-def update_hyperhdr_db_device(db_path: Path, device_cfg: dict[str, Any], instance: int = 0) -> bool:
+def map_wled_brightness(screen_pct: int, cfg: dict) -> int:
+    """Map screen brightness (0..100) to WLED brightness using WLED multiplier/offset/min/max."""
+    mul = float(cfg.get("wled_bri_multiplier", 1.0) or 1.0)
+    off = int(cfg.get("wled_bri_offset", 0) or 0)
+    mn = max(0, min(100, int(cfg.get("wled_bri_min", 5) or 0)))
+    mx = max(mn, min(100, int(cfg.get("wled_bri_max", 100) or 100)))
+    return max(mn, min(mx, int(round(screen_pct * mul + off))))
+
+
+def set_wled_http_brightness(ip: str, pct: int, timeout: float = 1.2) -> bool:
+    """Set WLED hardware brightness directly via http://<ip>/json/state (0..100 -> 0..255)."""
+    host = (ip or "").strip()
+    if not host:
+        return False
+    bri = max(1, min(255, int(round(max(0, min(100, int(pct))) * 255 / 100.0))))
+    payload = json.dumps({"bri": bri}).encode("utf-8")
+    req = urllib.request.Request(
+        f"http://{host}/json/state",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
+def update_hyperhdr_db_device(
+    db_path: Path,
+    device_cfg: dict[str, Any],
+    instance: int = 0,
+    grabber_fps: Optional[int] = None,
+) -> bool:
     """Update the `device` row directly in HyperHDR's SQLite database (`hyperhdr.db`).
 
     HyperHDR v22 protects `config/setconfig` behind `localAdminAuth`, so updating `hyperhdr.db`
@@ -303,6 +337,20 @@ def update_hyperhdr_db_device(db_path: Path, device_cfg: dict[str, Any], instanc
                     f"INSERT INTO settings (type, config, {inst_col}) VALUES ('device', ?, ?)",
                     (payload, instance),
                 )
+        if grabber_fps is not None:
+            fps_val = max(10, min(120, int(grabber_fps)))
+            sg_row = conn.execute("SELECT config FROM settings WHERE type = 'systemGrabber'").fetchone()
+            if sg_row and sg_row[0]:
+                try:
+                    sg_cfg = json.loads(sg_row[0])
+                    if isinstance(sg_cfg, dict):
+                        sg_cfg["fps"] = fps_val
+                        conn.execute(
+                            "UPDATE settings SET config = ? WHERE type = 'systemGrabber'",
+                            (json.dumps(sg_cfg, separators=(",", ":")),),
+                        )
+                except Exception:
+                    pass
         conn.commit()
         return True
     finally:
@@ -510,7 +558,8 @@ class HyperHDRManager:
         if not dbp.is_file():
             return (False, f"Brak bazy {dbp.name} (uruchom najpierw HyperHDR)")
         try:
-            ok = update_hyperhdr_db_device(dbp, dev_cfg)
+            fps_cfg = int(self.cfg.get("ambilight_fps", 30) or 30)
+            ok = update_hyperhdr_db_device(dbp, dev_cfg, grabber_fps=fps_cfg)
             target_desc = (
                 f"USB {dev_cfg['output']} @ {dev_cfg['rate']} baud (Adalight)"
                 if transport == "usb"
@@ -677,10 +726,12 @@ class HyperHDRManager:
         info = self._client.get_server_info()
         if not info:
             self._rpc_ok = False
+            self.state["wled_ok"] = False
             self._last_error = f"Brak odpowiedzi JSON-RPC :{self.port}"
             return
         self._rpc_ok = True
         self._last_error = ""
+        self.state["wled_ok"] = True
         if isinstance(info.get("effects"), list):
             self._available_effects = [
                 str(e.get("name")) for e in info["effects"] if isinstance(e, dict) and e.get("name")
@@ -688,12 +739,17 @@ class HyperHDRManager:
         comps = {c.get("name"): bool(c.get("enabled")) for c in info.get("components", []) if isinstance(c, dict)}
         led_on = comps.get("LEDDEVICE", False) and comps.get("ALL", True)
         grab_on = comps.get("GRABBER", False) or comps.get("SYSTEMGRABBER", False)
-        adj = info.get("adjustment", [])
-        bri = (
-            int(adj[0].get("brightness", self.state["ambilight_brightness"]))
-            if adj and isinstance(adj[0], dict)
-            else self.state["ambilight_brightness"]
-        )
+        # Keep DeskLink's direct WLED brightness if we are controlling WLED directly over IP
+        wled_ip = str(self.cfg.get("ambilight_wled_ip") or "").strip()
+        if wled_ip and self.cfg.get("ambilight_transport") == "ip":
+            bri = int(self.state["ambilight_brightness"])
+        else:
+            adj = info.get("adjustment", [])
+            bri = (
+                int(adj[0].get("brightness", self.state["ambilight_brightness"]))
+                if adj and isinstance(adj[0], dict)
+                else self.state["ambilight_brightness"]
+            )
 
         changed = (
             self.state["ambilight_on"] != led_on
@@ -831,9 +887,10 @@ class HyperHDRManager:
         self._on_ui_refresh()
 
     def on_screen_brightness_change(self, screen_pct: int) -> None:
-        """Automatically mirror monitor brightness to LEDs when linked mode is active."""
+        """Automatically mirror monitor brightness to LEDs using WLED multiplier/offset/min/max."""
         if self.enabled and self.state.get("ambilight_sync_brightness", True):
-            self.set_brightness(screen_pct)
+            mapped = map_wled_brightness(screen_pct, self.cfg)
+            self.set_brightness(mapped)
 
     def set_enabled_state(self, on: bool) -> bool:
         if not self.enabled:
@@ -866,7 +923,10 @@ class HyperHDRManager:
         if not self.enabled:
             return False
         val = max(0, min(100, int(round(float(pct)))))
-        if self._client.set_brightness(val):
+        ok_rpc = self._client.set_brightness(val)
+        wled_ip = str(self.cfg.get("ambilight_wled_ip") or "").strip()
+        ok_http = set_wled_http_brightness(wled_ip, val) if wled_ip else False
+        if ok_rpc or ok_http:
             self.state["ambilight_brightness"] = val
             self._publish("ambilight_brightness", str(val), True)
             self._on_ui_refresh()

@@ -16,18 +16,23 @@ from desklink.ambilight import (
     WledDevice,
     build_hyperhdr_device_config,
     discover_wled_devices,
+    map_wled_brightness,
     update_hyperhdr_db_device,
 )
+from desklink.arylic import ArylicBridge, ArylicClient
 from desklink.backends.base import NotificationRequest, PlatformBackend
 from desklink.backends.linux.telemetry import RaplReader, read_battery_power, read_drm_gpu, read_hwmon
 from desklink.backends.windows.display import parse_ddc_vcp_caps
 from desklink.brightness import compute_circadian_brightness, get_brightness_calibration, map_brightness
 from desklink.config import default_config, load_config, resolve_identity
+from desklink.ha_voice import HaVoiceManager, measure_mic_level_rms
 from desklink.mqtt_agent import SmartPublisher
 from desklink.notifications import NotificationManager, parse_notification_payload
+from desklink.philips_tv import JointSpaceClient, TvController
 from desklink.sensors import default_enabled_sensors, get_required_hw_groups, needs_hardware_backend
 from desklink.sound_gen import get_preset_wav
 from desklink.state import AppState
+from desklink.ui.tray import make_tray_image
 
 
 class TestZeroOverheadAndSensors(unittest.TestCase):
@@ -310,6 +315,93 @@ class TestLinuxSysfsTelemetry(unittest.TestCase):
             w = reader.read_watts()
             self.assertIsNotNone(w["cpu_power"])
             self.assertGreater(w["cpu_power"], 0.0)
+
+
+class TestV12StandaloneAndModules(unittest.TestCase):
+    def test_v12_defaults_and_ui_sensors_separation(self):
+        cfg = default_config()
+        self.assertTrue(cfg["ha_enabled"])
+        self.assertFalse(cfg["notifications_muted"])
+        self.assertIn("ui_sensors", cfg)
+        self.assertIn("monitor_sync_map", cfg)
+        self.assertEqual(cfg["ambilight_fps"], 30)
+        self.assertFalse(cfg["tv_enabled"])
+        self.assertFalse(cfg["arylic_enabled"])
+        self.assertFalse(cfg["voice_tts_enabled"])
+        self.assertFalse(cfg["voice_assist_enabled"])
+
+    def test_wled_brightness_multiplier(self):
+        cfg = {"wled_bri_multiplier": 1.2, "wled_bri_offset": -10, "wled_bri_min": 5, "wled_bri_max": 90}
+        self.assertEqual(map_wled_brightness(50, cfg), 50)
+        self.assertEqual(map_wled_brightness(0, cfg), 5)
+        self.assertEqual(map_wled_brightness(100, cfg), 90)
+
+    def test_notification_mute_suppresses_toast_and_sound(self):
+        backend = MagicMock(spec=PlatformBackend)
+        backend.show_notification.return_value = True
+        state = AppState()
+        mgr = NotificationManager({"notifications_enabled": True, "notifications_muted": True}, state, backend)
+        self.assertFalse(mgr.handle_notify("Test muted"))
+        self.assertFalse(mgr.handle_play_sound("chime"))
+        backend.show_notification.assert_not_called()
+        backend.play_sound.assert_not_called()
+
+    def test_tray_icon_4_corners_and_listening_mode(self):
+        # All OK green border + WLED screen cyan + bell + Arylic speaker
+        img1 = make_tray_image(
+            75, connected=True, auto_on=True, ambilight_on=True,
+            ha_enabled=True, wled_configured=True, wled_screen_mode=True, wled_ok=True,
+            notif_configured=True, notif_muted=False,
+            arylic_configured=True, arylic_ok=True,
+        )
+        self.assertEqual(img1.size, (64, 64))
+
+        # Standalone mode (ha_enabled=False, connected=False) -> NO red error border!
+        img_standalone = make_tray_image(50, connected=False, ha_enabled=False)
+        self.assertEqual(img_standalone.size, (64, 64))
+
+        # WLED offline + muted bell + TV offline
+        img_err = make_tray_image(
+            40, connected=True, ha_enabled=True,
+            wled_configured=True, wled_ok=False,
+            notif_configured=True, notif_muted=True,
+            tv_configured=True, tv_ok=False,
+        )
+        self.assertEqual(img_err.size, (64, 64))
+
+        # Voice listening mode
+        img_mic = make_tray_image(40, connected=True, voice_listening=True)
+        self.assertEqual(img_mic.size, (64, 64))
+
+    def test_tv_controller_mapping_and_zero_overhead_when_disabled(self):
+        cfg = default_config()
+        cfg["tv_multiplier"] = 1.1
+        cfg["tv_offset"] = -5
+        cfg["tv_min"] = 15
+        cfg["tv_max"] = 95
+        state = AppState()
+        ctrl = TvController(cfg, state, lambda *_: None, lambda: None)
+        self.assertFalse(ctrl.enabled)
+        self.assertEqual(ctrl.map_brightness(50), 50)
+        self.assertEqual(ctrl.map_brightness(0), 15)
+        self.assertEqual(ctrl.map_brightness(100), 95)
+
+    def test_arylic_and_voice_rms_helpers(self):
+        import struct
+
+        cfg = default_config()
+        state = AppState()
+        bridge = ArylicBridge(cfg, state, lambda: None)
+        self.assertFalse(bridge.enabled)
+
+        voice = HaVoiceManager(cfg, state, lambda: None)
+        self.assertFalse(voice.assist_enabled)
+        self.assertFalse(voice.tts_enabled)
+
+        silence = struct.pack("<8h", *([0] * 8))
+        loud = struct.pack("<8h", *([12000, -12000] * 4))
+        self.assertEqual(measure_mic_level_rms(silence), 0.0)
+        self.assertGreater(measure_mic_level_rms(loud), 0.5)
 
 
 if __name__ == "__main__":

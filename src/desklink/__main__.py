@@ -12,13 +12,16 @@ from pathlib import Path
 
 from desklink import __version__
 from desklink.ambilight import HyperHDRManager
+from desklink.arylic import ArylicBridge
 from desklink.backends import create_backend
 from desklink.brightness import BrightnessController, compute_circadian_brightness
 from desklink.config import get_app_dir, load_config
+from desklink.ha_voice import HaVoiceManager
 from desklink.mqtt_agent import MqttAgent
 from desklink.notifications import NotificationManager
+from desklink.philips_tv import TvController
 from desklink.remote_input import RemoteInputServer
-from desklink.sensors import SENSOR_BY_ID, needs_hardware_backend
+from desklink.sensors import SENSOR_BY_ID, SENSOR_CATALOG, needs_hardware_backend
 from desklink.state import AppState
 
 
@@ -75,11 +78,18 @@ def main(argv: list[str] | None = None) -> int:
     state = AppState()
     state["auto_brightness"] = bool(cfg.get("auto_brightness", False))
     state["lg32_sync"] = bool(cfg.get("ambient_ha_sync", False))
+    state["ha_enabled"] = bool(cfg.get("ha_enabled", True))
+    state["notifications_muted"] = bool(cfg.get("notifications_muted", False))
 
-    # Lazy-configure hardware sensors ONLY if user enabled at least one hardware sensor
+    # Lazy-configure hardware sensors ONLY if user enabled at least one hardware sensor (in UI or HA)
     enabled_sensors = cfg.get("enabled_sensors", {})
-    if needs_hardware_backend(enabled_sensors):
-        backend.configure_hardware_sensors(enabled_sensors)
+    ui_sensors = cfg.get("ui_sensors", {})
+    combined_sensors = {
+        spec.id: bool(enabled_sensors.get(spec.id, False) or ui_sensors.get(spec.id, False))
+        for spec in SENSOR_CATALOG
+    }
+    if needs_hardware_backend(combined_sensors):
+        backend.configure_hardware_sensors(combined_sensors)
     else:
         log.info("No hardware sensors enabled — hardware telemetry library NOT loaded (0%% overhead)")
 
@@ -95,16 +105,32 @@ def main(argv: list[str] | None = None) -> int:
         if mqtt_ref["mqtt"] is not None:
             mqtt_ref["mqtt"].publish_state(sub, val, retain=retain)
 
+    def _pub_raw(topic: str, val: str, qos: int = 0, retain: bool = False) -> None:
+        if mqtt_ref["mqtt"] is not None:
+            mqtt_ref["mqtt"].publish_raw(topic, val, qos=qos, retain=retain)
+
     brightness = BrightnessController(cfg, state, backend, _pub_state, _refresh_ui, config_path=args.config)
     ambilight = HyperHDRManager(cfg, state, _pub_state, _refresh_ui)
-    brightness.on_brightness_changed = ambilight.on_screen_brightness_change
+    tv_ctrl = TvController(cfg, state, _pub_raw, _refresh_ui)
+    arylic = ArylicBridge(cfg, state, _refresh_ui)
+    voice = HaVoiceManager(cfg, state, _refresh_ui)
+
+    def _on_bri_changed(pct: int) -> None:
+        ambilight.on_screen_brightness_change(pct)
+        if tv_ctrl.enabled and cfg.get("tv_sync_with_screens", True):
+            tv_ctrl.set_effective_brightness(pct, from_sync=True)
+
+    brightness.on_brightness_changed = _on_bri_changed
     notifier = NotificationManager(
         cfg,
         state,
         backend,
         on_popup_banner=lambda req: ui_ref["ui"].show_banner(req) if ui_ref["ui"] is not None else None,
     )
-    mqtt_agent = MqttAgent(cfg, state, backend, brightness, ambilight, notifier, _refresh_ui)
+    mqtt_agent = MqttAgent(
+        cfg, state, backend, brightness, ambilight, notifier, _refresh_ui,
+        tv_ctrl=tv_ctrl, voice=voice,
+    )
     mqtt_ref["mqtt"] = mqtt_agent
     remote_input = RemoteInputServer(backend)
 
@@ -126,6 +152,12 @@ def main(argv: list[str] | None = None) -> int:
         ambilight.start()
     else:
         log.info("Ambilight (HyperHDR) disabled — sidecar NOT started (0%% overhead)")
+
+    # Start direct LAN TV controller & Arylic volume bridge ONLY if enabled
+    if tv_ctrl.enabled:
+        tv_ctrl.start()
+    if arylic.enabled:
+        arylic.start()
 
     def _on_display_power(is_on: bool) -> None:
         prev = state["display_on"]
@@ -150,6 +182,8 @@ def main(argv: list[str] | None = None) -> int:
     def _shutdown(restart: bool = False) -> None:
         log.info("Shutting down DeskLink (restart=%s)...", restart)
         remote_input.stop()
+        tv_ctrl.stop()
+        arylic.stop()
         ambilight.stop()
         mqtt_agent.stop()
         backend.stop()
@@ -183,9 +217,17 @@ def main(argv: list[str] | None = None) -> int:
         ui = UiController(
             cfg, state, backend, brightness, mqtt_agent, ambilight,
             on_restart=lambda: _shutdown(True), config_path=args.config,
+            tv_ctrl=tv_ctrl, arylic=arylic, voice=voice,
+            on_quit=lambda: _shutdown(False),
         )
         ui_ref["ui"] = ui
         ui.start()
+
+        def _on_rmb() -> None:
+            if voice.assist_enabled:
+                voice.trigger_assist_listen()
+            else:
+                ui.open_popup()
 
         tray = TrayController(
             cfg, state, brightness, mqtt_agent, ambilight,
@@ -193,6 +235,9 @@ def main(argv: list[str] | None = None) -> int:
             on_open_settings=ui.open_settings,
             on_open_advanced=ui.open_advanced,
             on_quit=lambda: _shutdown(False),
+            on_right_click=_on_rmb,
+            tv_ctrl=tv_ctrl,
+            arylic=arylic,
         )
         tray_ref["tray"] = tray
         tray.run()

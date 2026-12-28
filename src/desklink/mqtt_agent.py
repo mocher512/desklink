@@ -91,6 +91,8 @@ class MqttAgent:
         ambilight: HyperHDRManager,
         notifier: NotificationManager,
         on_ui_refresh: Callable[[], None],
+        tv_ctrl=None,
+        voice=None,
     ) -> None:
         self.cfg = cfg
         self.state = state
@@ -99,12 +101,16 @@ class MqttAgent:
         self.ambilight = ambilight
         self.notifier = notifier
         self._on_ui_refresh = on_ui_refresh
+        self.tv_ctrl = tv_ctrl
+        self.voice = voice
         self.identity = resolve_identity(cfg)
         self.client: Optional[mqtt.Client] = None
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._awake_held = False
         self.smart = SmartPublisher(self.publish_state)
+        self.state["ha_enabled"] = bool(cfg.get("ha_enabled", True))
+        self.state["notifications_muted"] = bool(cfg.get("notifications_muted", False))
 
     @property
     def prefix(self) -> str:
@@ -137,6 +143,14 @@ class MqttAgent:
         self.state["notifications_enabled"] = val
         self.cfg["notifications_enabled"] = val
         self.publish_state("notifications_enabled", "ON" if val else "OFF", True)
+        self._on_ui_refresh()
+
+    def set_notifications_muted(self, muted: bool) -> None:
+        val = bool(muted)
+        self.state["notifications_muted"] = val
+        self.cfg["notifications_muted"] = val
+        self.publish_state("notifications_muted", "ON" if val else "OFF", True)
+        self._on_ui_refresh()
 
     def set_notification_sounds(self, enabled: bool) -> None:
         val = bool(enabled)
@@ -223,6 +237,7 @@ class MqttAgent:
             ("lg32_sync", "Synchro Ambient", "mdi:television-ambient-light"),
             ("keep_awake", "Blokada usypiania", "mdi:coffee"),
             ("notifications_enabled", "Powiadomienia", "mdi:bell"),
+            ("notifications_muted", "Wycisz powiadomienia", "mdi:bell-off"),
             ("notification_sounds", "Dźwięki powiadomień", "mdi:bell-ring"),
         ]:
             disc("switch", sw_id, {
@@ -380,12 +395,17 @@ class MqttAgent:
             self.set_keep_awake(payload.upper() == "ON")
         elif cmd == "notifications_enabled":
             self.set_notifications_enabled(payload.upper() == "ON")
+        elif cmd == "notifications_muted":
+            self.set_notifications_muted(payload.upper() == "ON")
         elif cmd == "notification_sounds":
             self.set_notification_sounds(payload.upper() == "ON")
         elif cmd == "notify":
             self.notifier.handle_notify(payload)
         elif cmd == "play_sound":
             self.notifier.handle_play_sound(payload)
+        elif cmd in ("announce", "play_url"):
+            if self.voice is not None:
+                self.voice.handle_announce_url(payload)
         elif cmd == "ambilight":
             self.ambilight.set_enabled_state(payload.upper() == "ON")
         elif cmd == "ambilight_grabber":
@@ -413,7 +433,9 @@ class MqttAgent:
             except Exception:
                 pass
         elif cmd == "brightness":
-            if self._tv_mqtt_prefix() and not self.state["has_laptop"] and not self.state["has_ext"]:
+            if self.tv_ctrl is not None and self.tv_ctrl.enabled and not self.state["has_laptop"] and not self.state["has_ext"]:
+                self.tv_ctrl.set_effective_brightness(int(round(float(payload))), from_sync=True)
+            elif self._tv_mqtt_prefix() and not self.state["has_laptop"] and not self.state["has_ext"]:
                 self.set_tv_contrast(payload)
             else:
                 self.brightness.set_brightness_target("all", payload, from_auto=True)
@@ -456,73 +478,82 @@ class MqttAgent:
 
     def _run(self) -> None:
         ident = self.identity
-        client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=f"{ident['dev_id']}_{os.getpid()}")
-        self.client = client
-        if self.cfg.get("user"):
-            client.username_pw_set(self.cfg["user"], self.cfg.get("password", ""))
-        client.will_set(self.avail_topic, "offline", qos=1, retain=True)
+        ha_enabled = bool(self.cfg.get("ha_enabled", True))
+        self.state["ha_enabled"] = ha_enabled
 
-        def on_connect(c, userdata, flags, reason_code, properties):
-            if reason_code == 0:
-                self.state["mqtt_connected"] = True
-                log.info("Connected to MQTT broker %s:%s", self.cfg["host"], self.cfg["port"])
-                c.publish(self.avail_topic, "online", qos=1, retain=True)
-                c.subscribe(f"{self.prefix}/cmd/#")
-                tv_pfx = self._tv_mqtt_prefix()
-                if tv_pfx:
-                    c.subscribe(f"{tv_pfx}/contrast")
-                    c.subscribe(f"{tv_pfx}/brightness")
-                self.publish_discovery()
-                self.smart.reset()
-                c.publish(f"{self.prefix}/auto_brightness", "ON" if self.state["auto_brightness"] else "OFF", retain=True)
-                c.publish(f"{self.prefix}/lg32_sync", "ON" if self.state["lg32_sync"] else "OFF", retain=True)
-                c.publish(f"{self.prefix}/keep_awake", "ON" if self.state["keep_awake"] else "OFF", retain=True)
-                c.publish(f"{self.prefix}/display_on", "ON" if self.state["display_on"] else "OFF", qos=1, retain=True)
-                c.publish(f"{self.prefix}/notifications_enabled", "ON" if self.state["notifications_enabled"] else "OFF", retain=True)
-                c.publish(f"{self.prefix}/notification_sounds", "ON" if self.state["notification_sounds"] else "OFF", retain=True)
-                cal = self.brightness.calibration()
-                c.publish(f"{self.prefix}/bri_sys_min", str(cal["sys_min"]), retain=True)
-                c.publish(f"{self.prefix}/bri_sys_max", str(cal["sys_max"]), retain=True)
-                if self.ambilight.enabled:
-                    c.publish(f"{self.prefix}/ambilight", "ON" if self.state["ambilight_on"] else "OFF", retain=True)
-                    c.publish(f"{self.prefix}/ambilight_grabber", "ON" if self.state["ambilight_grabber"] else "OFF", retain=True)
-                    c.publish(f"{self.prefix}/ambilight_brightness", str(self.state["ambilight_brightness"]), retain=True)
-                    c.publish(f"{self.prefix}/ambilight_mode", str(self.state["ambilight_mode"]), retain=True)
-                    c.publish(f"{self.prefix}/ambilight_sync_brightness", "ON" if self.state["ambilight_sync_brightness"] else "OFF", retain=True)
+        if ha_enabled:
+            client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=f"{ident['dev_id']}_{os.getpid()}")
+            self.client = client
+            if self.cfg.get("user"):
+                client.username_pw_set(self.cfg["user"], self.cfg.get("password", ""))
+            client.will_set(self.avail_topic, "offline", qos=1, retain=True)
+
+            def on_connect(c, userdata, flags, reason_code, properties):
+                if reason_code == 0:
+                    self.state["mqtt_connected"] = True
+                    log.info("Connected to MQTT broker %s:%s", self.cfg["host"], self.cfg["port"])
+                    c.publish(self.avail_topic, "online", qos=1, retain=True)
+                    c.subscribe(f"{self.prefix}/cmd/#")
+                    tv_pfx = self._tv_mqtt_prefix()
+                    if tv_pfx:
+                        c.subscribe(f"{tv_pfx}/contrast")
+                        c.subscribe(f"{tv_pfx}/brightness")
+                    self.publish_discovery()
+                    self.smart.reset()
+                    c.publish(f"{self.prefix}/auto_brightness", "ON" if self.state["auto_brightness"] else "OFF", retain=True)
+                    c.publish(f"{self.prefix}/lg32_sync", "ON" if self.state["lg32_sync"] else "OFF", retain=True)
+                    c.publish(f"{self.prefix}/keep_awake", "ON" if self.state["keep_awake"] else "OFF", retain=True)
+                    c.publish(f"{self.prefix}/display_on", "ON" if self.state["display_on"] else "OFF", qos=1, retain=True)
+                    c.publish(f"{self.prefix}/notifications_enabled", "ON" if self.state["notifications_enabled"] else "OFF", retain=True)
+                    c.publish(f"{self.prefix}/notifications_muted", "ON" if self.state["notifications_muted"] else "OFF", retain=True)
+                    c.publish(f"{self.prefix}/notification_sounds", "ON" if self.state["notification_sounds"] else "OFF", retain=True)
+                    cal = self.brightness.calibration()
+                    c.publish(f"{self.prefix}/bri_sys_min", str(cal["sys_min"]), retain=True)
+                    c.publish(f"{self.prefix}/bri_sys_max", str(cal["sys_max"]), retain=True)
+                    if self.ambilight.enabled:
+                        c.publish(f"{self.prefix}/ambilight", "ON" if self.state["ambilight_on"] else "OFF", retain=True)
+                        c.publish(f"{self.prefix}/ambilight_grabber", "ON" if self.state["ambilight_grabber"] else "OFF", retain=True)
+                        c.publish(f"{self.prefix}/ambilight_brightness", str(self.state["ambilight_brightness"]), retain=True)
+                        c.publish(f"{self.prefix}/ambilight_mode", str(self.state["ambilight_mode"]), retain=True)
+                        c.publish(f"{self.prefix}/ambilight_sync_brightness", "ON" if self.state["ambilight_sync_brightness"] else "OFF", retain=True)
+                    self._on_ui_refresh()
+                else:
+                    log.error("MQTT connect failed: %s", reason_code)
+
+            def on_disconnect(c, userdata, flags, reason_code, properties):
+                self.state["mqtt_connected"] = False
                 self._on_ui_refresh()
-            else:
-                log.error("MQTT connect failed: %s", reason_code)
 
-        def on_disconnect(c, userdata, flags, reason_code, properties):
+            def on_message(c, userdata, msg):
+                payload = msg.payload.decode("utf-8", errors="ignore").strip()
+                tv_pfx = self._tv_mqtt_prefix()
+                if tv_pfx and msg.topic == f"{tv_pfx}/contrast":
+                    try:
+                        self.state["tv_contrast"] = max(0, min(100, int(round(float(payload)))))
+                        self._on_ui_refresh()
+                    except Exception:
+                        pass
+                    return
+                if tv_pfx and msg.topic == f"{tv_pfx}/brightness":
+                    try:
+                        self.state["tv_brightness"] = max(0, min(100, int(round(float(payload)))))
+                    except Exception:
+                        pass
+                    return
+                cmd = msg.topic.split("/")[-1]
+                log.info("MQTT cmd %s = %s", cmd, payload[:120])
+                threading.Thread(target=self._handle_command, args=(cmd, payload), daemon=True).start()
+
+            client.on_connect = on_connect
+            client.on_disconnect = on_disconnect
+            client.on_message = on_message
+            client.reconnect_delay_set(min_delay=2, max_delay=30)
+            client.connect_async(self.cfg["host"], int(self.cfg.get("port", 1883)), keepalive=30)
+            client.loop_start()
+        else:
+            log.info("Home Assistant integration disabled (ha_enabled=False) — running 100%% standalone")
             self.state["mqtt_connected"] = False
             self._on_ui_refresh()
-
-        def on_message(c, userdata, msg):
-            payload = msg.payload.decode("utf-8", errors="ignore").strip()
-            tv_pfx = self._tv_mqtt_prefix()
-            if tv_pfx and msg.topic == f"{tv_pfx}/contrast":
-                try:
-                    self.state["tv_contrast"] = max(0, min(100, int(round(float(payload)))))
-                    self._on_ui_refresh()
-                except Exception:
-                    pass
-                return
-            if tv_pfx and msg.topic == f"{tv_pfx}/brightness":
-                try:
-                    self.state["tv_brightness"] = max(0, min(100, int(round(float(payload)))))
-                except Exception:
-                    pass
-                return
-            cmd = msg.topic.split("/")[-1]
-            log.info("MQTT cmd %s = %s", cmd, payload[:120])
-            threading.Thread(target=self._handle_command, args=(cmd, payload), daemon=True).start()
-
-        client.on_connect = on_connect
-        client.on_disconnect = on_disconnect
-        client.on_message = on_message
-        client.reconnect_delay_set(min_delay=2, max_delay=30)
-        client.connect_async(self.cfg["host"], int(self.cfg.get("port", 1883)), keepalive=30)
-        client.loop_start()
 
         prev_net = psutil.net_io_counters()
         prev_dio = psutil.disk_io_counters()
@@ -553,9 +584,15 @@ class MqttAgent:
                     self.publish_raw(self.avail_topic, "online", qos=1, retain=True)
 
                 enabled_map = self.cfg.get("enabled_sensors", {})
+                ui_map = self.cfg.get("ui_sensors", {})
+                # Read any sensor enabled either for local UI preview OR for HA publishing
+                active_map = {
+                    spec.id: bool(enabled_map.get(spec.id, False) or ui_map.get(spec.id, False))
+                    for spec in SENSOR_CATALOG
+                }
 
                 def pub_sensor(sid: str, val: Any) -> None:
-                    if val is None or not enabled_map.get(sid, False):
+                    if val is None or not ha_enabled or not enabled_map.get(sid, False):
                         return
                     spec = SENSOR_BY_ID[sid]
                     self.smart.publish_if_needed(
@@ -599,11 +636,11 @@ class MqttAgent:
                 elif loop_count % 4 == 0:
                     self._on_ui_refresh()
 
-                if enabled_map.get("active_window", False):
+                if active_map.get("active_window", False):
                     pub_sensor("active_window", self.backend.get_active_window())
 
                 # Disk I/O & usage
-                if enabled_map.get("disk_speed", False):
+                if active_map.get("disk_speed", False):
                     try:
                         dio = psutil.disk_io_counters()
                         if dio and prev_dio:
@@ -613,17 +650,19 @@ class MqttAgent:
                                 / (1024.0 * 1024.0),
                                 1,
                             )
-                            pub_sensor("disk_speed", max(0.0, d_mbs))
+                            d_val = max(0.0, d_mbs)
+                            self.state["disk_speed"] = d_val
+                            pub_sensor("disk_speed", d_val)
                         prev_dio = dio
                     except Exception:
                         pass
 
-                if loop_count % 30 == 0 and (enabled_map.get("disk_c", False) or enabled_map.get("disk_all", False)):
+                if loop_count % 30 == 0 and (active_map.get("disk_c", False) or active_map.get("disk_all", False)):
                     try:
                         root_mp = "C:\\" if os.name == "nt" else "/"
-                        if enabled_map.get("disk_c", False):
+                        if active_map.get("disk_c", False):
                             pub_sensor("disk_c", round(psutil.disk_usage(root_mp).percent, 1))
-                        if enabled_map.get("disk_all", False):
+                        if active_map.get("disk_all", False):
                             parts_txt = []
                             for p in psutil.disk_partitions(all=False):
                                 if os.name == "nt" and "fixed" not in (p.opts or "").lower():
@@ -644,58 +683,69 @@ class MqttAgent:
                 # Network & dynamic IP
                 net = psutil.net_io_counters()
                 if net and prev_net:
-                    down_mbps = round((net.bytes_recv - prev_net.bytes_recv) * 8.0 / dt / 1_000_000.0, 1)
-                    up_mbps = round((net.bytes_sent - prev_net.bytes_sent) * 8.0 / dt / 1_000_000.0, 1)
-                    pub_sensor("net_down", max(0.0, down_mbps))
-                    pub_sensor("net_up", max(0.0, up_mbps))
+                    down_mbps = max(0.0, round((net.bytes_recv - prev_net.bytes_recv) * 8.0 / dt / 1_000_000.0, 1))
+                    up_mbps = max(0.0, round((net.bytes_sent - prev_net.bytes_sent) * 8.0 / dt / 1_000_000.0, 1))
+                    if active_map.get("net_down", False):
+                        self.state["net_down"] = down_mbps
+                        pub_sensor("net_down", down_mbps)
+                    if active_map.get("net_up", False):
+                        self.state["net_up"] = up_mbps
+                        pub_sensor("net_up", up_mbps)
                 prev_net, prev_ts = net, now
 
                 if loop_count % 10 == 0:
-                    if enabled_map.get("wifi_speed", False):
+                    if active_map.get("wifi_speed", False):
                         try:
                             stats = psutil.net_if_stats()
                             spd = max(
                                 (s.speed for n, s in stats.items() if s.isup and s.speed > 0 and "loopback" not in n.lower()),
                                 default=0,
                             )
+                            self.state["wifi_speed"] = spd
                             pub_sensor("wifi_speed", spd)
                         except Exception:
                             pass
-                    if enabled_map.get("ip", True):
+                    if active_map.get("ip", True):
                         lip = detect_local_ip(self.cfg.get("host", "192.168.1.70"), int(self.cfg.get("port", 1883)))
                         if lip:
                             self.state["ip"] = lip
                             pub_sensor("ip", lip)
 
-                # Selective Hardware Telemetry (ONLY runs when at least one hw sensor is enabled!)
+                # Selective Hardware Telemetry (ONLY runs when at least one hw sensor is enabled in UI or HA!)
                 hw_cpu_freq = None
-                if needs_hardware_backend(enabled_map):
-                    hw = self.backend.read_hardware_telemetry(enabled_map)
+                if needs_hardware_backend(active_map):
+                    hw = self.backend.read_hardware_telemetry(active_map)
                     hw_cpu_freq = hw.get("cpu_freq")
                     for k, v in hw.items():
                         if v is not None and k in SENSOR_BY_ID:
                             self.state[k] = v
                             pub_sensor(k, v)
 
-                if enabled_map.get("cpu_freq", False):
+                if active_map.get("cpu_freq", False):
                     if hw_cpu_freq is not None:
+                        self.state["cpu_freq"] = hw_cpu_freq
                         pub_sensor("cpu_freq", hw_cpu_freq)
                     else:
                         try:
                             f = psutil.cpu_freq()
                             if f and f.current:
-                                pub_sensor("cpu_freq", round(f.current / 1000.0, 2))
+                                ghz = round(f.current / 1000.0, 2)
+                                self.state["cpu_freq"] = ghz
+                                pub_sensor("cpu_freq", ghz)
                         except Exception:
                             pass
 
-                if loop_count % 15 == 0 and enabled_map.get("uptime", False):
+                if loop_count % 15 == 0 and active_map.get("uptime", False):
                     pub_sensor("uptime", round((time.time() - psutil.boot_time()) / 3600.0, 1))
 
                 if loop_count % 5 == 0:
                     bat = psutil.sensors_battery()
                     if bat is not None:
-                        pub_sensor("battery", round(bat.percent))
-                        self.smart.publish_if_needed("charging", "ON" if bat.power_plugged else "OFF", max_age=120.0, now=now)
+                        bpct = round(bat.percent)
+                        self.state["battery"] = bpct
+                        pub_sensor("battery", bpct)
+                        if ha_enabled:
+                            self.smart.publish_if_needed("charging", "ON" if bat.power_plugged else "OFF", max_age=120.0, now=now)
 
                 if loop_count % 45 == 0:
                     if self.state["auto_brightness"] and not self.state["mqtt_connected"]:
