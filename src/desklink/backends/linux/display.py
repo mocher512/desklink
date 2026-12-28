@@ -23,6 +23,9 @@ class LinuxDisplay:
         self._env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{uid}")
         self._env.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path=/run/user/{uid}/bus")
         self._kde_max: Optional[int] = None
+        self._ddc_bus: dict[int, int] = {}
+        self._mon_cache: list[MonitorInfo] = []
+        self._mon_cache_ts: float = 0.0
 
     def _kde_call_int(self, method: str) -> Optional[int]:
         if not self._busctl:
@@ -43,7 +46,12 @@ class LinuxDisplay:
         except Exception:
             return None
 
-    def list_monitors(self) -> list[MonitorInfo]:
+    def list_monitors(self, force_refresh: bool = False) -> list[MonitorInfo]:
+        import time as _time
+        now = _time.monotonic()
+        if not force_refresh and self._mon_cache and (now - self._mon_cache_ts) < 30.0:
+            return list(self._mon_cache)
+
         mons: list[MonitorInfo] = []
         # 1) KDE PowerDevil internal brightness (works on Wayland!)
         kde_max = self._kde_call_int("brightnessMax")
@@ -67,16 +75,29 @@ class LinuxDisplay:
                     capture_output=True, text=True, timeout=4, check=False,
                 )
                 cur_disp = None
+                cur_bus = None
                 for line in res.stdout.splitlines():
-                    m_d = re.match(r"Display\s+(\d+)", line.strip())
+                    s = line.strip()
+                    m_d = re.match(r"Display\s+(\d+)", s)
                     if m_d:
                         cur_disp = int(m_d.group(1))
-                    elif cur_disp is not None and "Monitor:" in line:
-                        name = line.split("Monitor:", 1)[1].strip() or f"Monitor {cur_disp}"
+                        cur_bus = None
+                    elif cur_disp is not None and "I2C bus:" in s:
+                        m_b = re.search(r"/dev/i2c-(\d+)", s)
+                        if m_b:
+                            cur_bus = int(m_b.group(1))
+                    elif cur_disp is not None and "Monitor:" in s:
+                        name = s.split("Monitor:", 1)[1].strip() or f"Monitor {cur_disp}"
+                        if cur_bus is not None:
+                            self._ddc_bus[cur_disp] = cur_bus
                         mons.append(MonitorInfo(index=cur_disp, name=name[:24], method="ddcutil", is_internal=False))
                         cur_disp = None
+                        cur_bus = None
             except Exception:
                 pass
+        if mons:
+            self._mon_cache = list(mons)
+            self._mon_cache_ts = now
         return mons
 
     def get_brightness(self, mon: MonitorInfo) -> Optional[int]:
@@ -138,8 +159,10 @@ class LinuxDisplay:
                 return False
         if mon.method == "ddcutil" and self._ddcutil:
             try:
+                bus = self._ddc_bus.get(mon.index)
+                target_args = ["--bus", str(bus)] if bus is not None else ["--display", str(mon.index)]
                 res = subprocess.run(
-                    [self._ddcutil, "--display", str(mon.index), "setvcp", "10", str(pct)],
+                    [self._ddcutil, *target_args, "--noverify", "--sleep-multiplier", ".1", "setvcp", "10", str(pct)],
                     capture_output=True, timeout=4, check=False,
                 )
                 return res.returncode == 0

@@ -502,7 +502,7 @@ class UiController:
         if not tv_only:
             s_all, l_all, all_lbox = add_slider(
                 bri_card, "all", "☀ Wszystkie", self.state["bri_all"], APPLE_AMBER,
-                lambda v: self.brightness.set_brightness_target("all", v),
+                lambda v: self.brightness.set_brightness_smooth(v),
             )
             mons = self.backend.list_monitors()
             mon_expanded = {"open": False}

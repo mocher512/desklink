@@ -110,6 +110,13 @@ class BrightnessController:
         self._vcp_backoff_until: dict[str, float] = {}
         self.last_write_ts: float = 0.0
         self.on_brightness_changed: Optional[Callable[[int], None]] = None
+        self._smooth_lock = threading.Lock()
+        self._smooth_target: Optional[int] = None
+        self._smooth_seq: int = 0
+        self._smooth_need_persist_auto = False
+        self._fast_event = threading.Event()
+        self._ext_event = threading.Event()
+        self._smooth_started = False
 
     def calibration(self) -> dict:
         return get_brightness_calibration(self.cfg)
@@ -188,6 +195,13 @@ class BrightnessController:
         return ok
 
     def read_brightness(self) -> tuple[Optional[int], Optional[int], Optional[int], int]:
+        if (time.monotonic() - self.last_write_ts) < 4.0:
+            return (
+                self.state["bri_all"],
+                self.state["bri_laptop"] if self.state["has_laptop"] else None,
+                self.state["bri_ext"] if self.state["has_ext"] else None,
+                self.state["monitors"],
+            )
         with self._lock:
             laptop_mon, ext_mons, ext_name, infos = self._split_monitors()
             self.state["has_laptop"] = laptop_mon is not None
@@ -240,11 +254,121 @@ class BrightnessController:
         lap_pct, ext_pct = map_brightness(pct, cal)
         return lap_pct if mon.is_internal else ext_pct
 
+    def _ensure_smooth_workers(self) -> None:
+        if self._smooth_started:
+            return
+        self._smooth_started = True
+        threading.Thread(target=self._smooth_fast_worker, name="bri-fast", daemon=True).start()
+        threading.Thread(target=self._smooth_ext_worker, name="bri-ext", daemon=True).start()
+
+    def _smooth_fast_worker(self) -> None:
+        seen_seq = -1
+        pending_mqtt = False
+        while True:
+            triggered = self._fast_event.wait(timeout=0.18 if pending_mqtt else 30.0)
+            if triggered:
+                self._fast_event.clear()
+                with self._smooth_lock:
+                    val = self._smooth_target
+                    seq = self._smooth_seq
+                    need_persist = self._smooth_need_persist_auto
+                    self._smooth_need_persist_auto = False
+                if need_persist:
+                    self._persist_auto_brightness(False)
+                    self._publish("auto_brightness", "OFF", True)
+                if val is None or seq == seen_seq:
+                    continue
+                seen_seq = seq
+                cal = self.calibration()
+                laptop_mon, _, _, _ = self._split_monitors()
+                if laptop_mon is not None and self._is_mon_synced(laptop_mon.name):
+                    lap_pct = self._map_for_mon(laptop_mon, val, cal)
+                    self.last_write_ts = time.monotonic()
+                    self._write_mon(laptop_mon, lap_pct)
+                if self.on_brightness_changed is not None:
+                    try:
+                        self.on_brightness_changed(val)
+                    except Exception:
+                        pass
+                pending_mqtt = True
+            elif pending_mqtt:
+                # 180ms of quiet -> publish final settled values to MQTT once
+                pending_mqtt = False
+                self._publish("brightness", str(self.state["bri_all"]), True)
+                if self.state["has_laptop"]:
+                    self._publish("brightness_laptop", str(self.state["bri_laptop"]), True)
+                if self.state["has_ext"]:
+                    self._publish("brightness_lg", str(self.state["bri_ext"]), True)
+
+    def _smooth_ext_worker(self) -> None:
+        seen_seq = -1
+        while True:
+            self._ext_event.wait(timeout=30.0)
+            self._ext_event.clear()
+            while True:
+                with self._smooth_lock:
+                    val = self._smooth_target
+                    seq = self._smooth_seq
+                if val is None or seq == seen_seq:
+                    break
+                seen_seq = seq
+                cal = self.calibration()
+                _, ext_mons, _, _ = self._split_monitors()
+                for m in ext_mons:
+                    if not self._is_mon_synced(m.name):
+                        continue
+                    ext_pct = self._map_for_mon(m, val, cal)
+                    self.last_write_ts = time.monotonic()
+                    self._write_mon(m, ext_pct)
+                # Loop immediately if a newer scroll target arrived while DDC/CI was running
+                with self._smooth_lock:
+                    if self._smooth_seq == seen_seq:
+                        break
+
+    def set_brightness_smooth(self, pct: int | float | str) -> int:
+        """Non-blocking, coalesced brightness change for smooth scroll & slider dragging."""
+        val = max(0, min(100, int(round(float(pct)))))
+        cal = self.calibration()
+        with self._smooth_lock:
+            self._ensure_smooth_workers()
+            self._smooth_target = val
+            self._smooth_seq += 1
+            self.last_write_ts = time.monotonic()
+            if self.state["auto_brightness"]:
+                self.state["auto_brightness"] = False
+                self.state["auto_paused"] = True
+                self._smooth_need_persist_auto = True
+            lap_v, ext_v = map_brightness(val, cal)
+            self.state["bri_all"] = val
+            if self.state["has_laptop"]:
+                self.state["bri_laptop"] = lap_v
+            if self.state["has_ext"]:
+                self.state["bri_ext"] = ext_v
+            mvals = dict(self.state.get("monitor_values") or {})
+            for mname in list(mvals.keys()):
+                if self._is_mon_synced(mname):
+                    mvals[mname] = lap_v if "laptop" in mname.lower() else ext_v
+            self.state["monitor_values"] = mvals
+        self._fast_event.set()
+        self._ext_event.set()
+        self._on_ui_refresh()
+        return val
+
+    def adjust_brightness_smooth(self, delta_pct: int) -> int:
+        """Non-blocking relative brightness step (ideal for tray mouse-wheel scroll)."""
+        with self._smooth_lock:
+            base = self._smooth_target if (self._smooth_target is not None and (time.monotonic() - self.last_write_ts) < 2.0) else int(self.state["bri_all"])
+            nxt = max(0, min(100, base + int(delta_pct)))
+        return self.set_brightness_smooth(nxt)
+
     def set_brightness_target(self, target: str, pct: int | float | str, from_auto: bool = False) -> None:
         val = max(0, min(100, int(round(float(pct)))))
         cal = self.calibration()
         if from_auto and target == "all":
             val = max(cal["sys_min"], min(cal["sys_max"], val))
+        if target == "all":
+            with self._smooth_lock:
+                self._smooth_target = val
         if not from_auto and self.state["auto_brightness"]:
             self.state["auto_brightness"] = False
             self.state["auto_paused"] = True

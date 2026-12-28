@@ -341,23 +341,18 @@ class TrayController:
                                 ms = ctypes.cast(lParam, ctypes.POINTER(_MSLLHOOKSTRUCT)).contents
                                 delta = ctypes.c_short((ms.mouseData >> 16) & 0xFFFF).value
                                 step = 5 if delta > 0 else -5
-                                with self._scroll_lock:
-                                    tv_only = bool((self.cfg.get("tv_mqtt_prefix") or "").strip()) and not self.state["has_laptop"] and not self.state["has_ext"]
-                                    base_cur = self.state["tv_contrast"] if tv_only else self.state["bri_all"]
-                                    cur = self._scroll_pending["val"] if self._scroll_pending["val"] is not None else base_cur
-                                    nxt = max(0, min(100, cur + step))
-                                    self._scroll_pending["val"] = nxt
-                                    if tv_only:
+                                tv_only = bool((self.cfg.get("tv_mqtt_prefix") or "").strip()) and not self.state["has_laptop"] and not self.state["has_ext"]
+                                if tv_only:
+                                    with self._scroll_lock:
+                                        base_cur = self.state["tv_contrast"]
+                                        cur = self._scroll_pending["val"] if self._scroll_pending["val"] is not None else base_cur
+                                        nxt = max(0, min(100, cur + step))
+                                        self._scroll_pending["val"] = nxt
                                         self.state["tv_contrast"] = nxt
-                                    else:
-                                        self.state["bri_all"] = nxt
-                                        lap_v, ext_v = map_brightness(nxt, self.brightness.calibration())
-                                        if self.state["has_ext"]:
-                                            self.state["bri_ext"] = ext_v
-                                        if self.state["has_laptop"]:
-                                            self.state["bri_laptop"] = lap_v
-                                self._scroll_event.set()
-                                threading.Thread(target=self.update, daemon=True).start()
+                                    self._scroll_event.set()
+                                    threading.Thread(target=self.update, daemon=True).start()
+                                else:
+                                    self.brightness.adjust_brightness_smooth(step)
                                 return 1
                 except Exception:
                     pass
@@ -480,13 +475,13 @@ class TrayController:
         tv_only = has_tv and not self.state["has_laptop"] and not self.state["has_ext"]
         if tv_only:
             nxt = max(0, min(100, int(self.state["tv_contrast"]) + step))
+            self.state["tv_contrast"] = nxt
             if self.tv_ctrl is not None:
-                self.tv_ctrl.set_effective_brightness(nxt)
+                threading.Thread(target=self.tv_ctrl.set_effective_brightness, args=(nxt,), daemon=True).start()
             else:
-                self.mqtt_agent.set_tv_contrast(nxt)
+                threading.Thread(target=self.mqtt_agent.set_tv_contrast, args=(nxt,), daemon=True).start()
         else:
-            nxt = max(0, min(100, int(self.state["bri_all"]) + step))
-            self.brightness.set_brightness_target("all", nxt)
+            self.brightness.adjust_brightness_smooth(step)
 
     def _handle_rmb(self, _x: int = 0, _y: int = 0) -> None:
         if self._on_right_click is not None:

@@ -185,7 +185,10 @@ class LinuxStatusNotifierTray:
             @method()
             def Scroll(self, delta: "i", orientation: "s"):
                 if str(orientation).lower() in ("vertical", ""):
-                    threading.Thread(target=parent._on_scroll, args=(int(delta),), daemon=True).start()
+                    try:
+                        parent._on_scroll(int(delta))
+                    except Exception:
+                        pass
 
             @signal()
             def NewTitle(self):
