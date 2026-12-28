@@ -468,10 +468,12 @@ class MqttAgent:
             time.sleep(0.2)
             self.backend.suspend(hibernate=(cmd == "hibernate"))
         elif cmd == "restart":
+            self.ambilight.on_suspend()
             self.ambilight.stop()
             self.publish_raw(self.avail_topic, "offline", qos=1, retain=True)
             self.backend.restart_os()
         elif cmd == "shutdown":
+            self.ambilight.on_suspend()
             self.ambilight.stop()
             self.publish_raw(self.avail_topic, "offline", qos=1, retain=True)
             self.backend.shutdown_os()

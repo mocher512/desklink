@@ -181,6 +181,8 @@ def main(argv: list[str] | None = None) -> int:
 
     def _shutdown(restart: bool = False) -> None:
         log.info("Shutting down DeskLink (restart=%s)...", restart)
+        if not restart:
+            ambilight.on_suspend()
         remote_input.stop()
         tv_ctrl.stop()
         arylic.stop()

@@ -254,6 +254,25 @@ def map_wled_brightness(screen_pct: int, cfg: dict) -> int:
     return max(mn, min(mx, int(round(screen_pct * mul + off))))
 
 
+def set_wled_http_power(ip: str, on: bool, timeout: float = 1.2) -> bool:
+    """Directly turn WLED strip ON (lor=0) or OFF via http://<ip>/json/state."""
+    host = (ip or "").strip()
+    if not host:
+        return False
+    payload = json.dumps({"on": True, "lor": 0} if on else {"on": False}).encode("utf-8")
+    req = urllib.request.Request(
+        f"http://{host}/json/state",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
 def set_wled_http_brightness(ip: str, pct: int, timeout: float = 1.2) -> bool:
     """Set WLED hardware brightness directly via http://<ip>/json/state (0..100 -> 0..255)."""
     host = (ip or "").strip()
@@ -926,7 +945,9 @@ class HyperHDRManager:
             self._effect_stop.set()
         ok1 = self._client.set_component("ALL", on)
         ok2 = self._client.set_component("LEDDEVICE", on)
-        if ok1 or ok2:
+        wled_ip = str(self.cfg.get("ambilight_wled_ip") or "").strip()
+        ok_http = set_wled_http_power(wled_ip, bool(on)) if wled_ip else False
+        if ok1 or ok2 or ok_http:
             self.state["ambilight_on"] = bool(on)
             self.state["ambilight_paused_by_display"] = False
             self._publish("ambilight", "ON" if on else "OFF", True)
@@ -966,19 +987,24 @@ class HyperHDRManager:
     def on_display_power_change(self, display_on: bool) -> None:
         if not self.enabled or not self.cfg.get("ambilight_auto_off_on_display_off", True):
             return
+        wled_ip = str(self.cfg.get("ambilight_wled_ip") or "").strip()
         if not display_on:
+            self._effect_stop.set()
             if self.state.get("ambilight_on"):
-                self._effect_stop.set()
                 self.state["ambilight_paused_by_display"] = True
-                self._client.set_component("LEDDEVICE", False)
-                self.state["ambilight_on"] = False
-                self._publish("ambilight", "OFF", True)
-                log.info("Ambilight paused (display turned OFF)")
+            self._client.set_component("LEDDEVICE", False)
+            if wled_ip:
+                set_wled_http_power(wled_ip, False)
+            self.state["ambilight_on"] = False
+            self._publish("ambilight", "OFF", True)
+            log.info("Ambilight turned OFF (display turned OFF)")
         else:
             if self.state.get("ambilight_paused_by_display") and self.cfg.get("ambilight_auto_resume", True):
                 self.state["ambilight_paused_by_display"] = False
                 self._client.set_component("ALL", True)
                 self._client.set_component("LEDDEVICE", True)
+                if wled_ip:
+                    set_wled_http_power(wled_ip, True)
                 self.state["ambilight_on"] = True
                 if self.state.get("ambilight_mode") != "Ekran (Ambilight)":
                     self.set_mode(self.state["ambilight_mode"])
@@ -986,12 +1012,16 @@ class HyperHDRManager:
                 log.info("Ambilight resumed (display turned ON)")
 
     def on_suspend(self) -> None:
-        if not self.enabled:
+        """Turn off HyperHDR + physical WLED strip when sleeping, hibernating, or shutting down."""
+        if not self.enabled or not self.cfg.get("ambilight_auto_off_on_display_off", True):
             return
+        self._effect_stop.set()
         if self.state.get("ambilight_on"):
-            self._effect_stop.set()
             self.state["ambilight_paused_by_display"] = True
-            self._client.set_component("LEDDEVICE", False)
-            self.state["ambilight_on"] = False
-            self._publish("ambilight", "OFF", True)
-            log.info("Ambilight turned OFF before suspend")
+        self._client.set_component("LEDDEVICE", False)
+        wled_ip = str(self.cfg.get("ambilight_wled_ip") or "").strip()
+        if wled_ip:
+            set_wled_http_power(wled_ip, False)
+        self.state["ambilight_on"] = False
+        self._publish("ambilight", "OFF", True)
+        log.info("Ambilight + WLED turned OFF before suspend/hibernate/shutdown")
