@@ -260,7 +260,7 @@ def set_wled_http_brightness(ip: str, pct: int, timeout: float = 1.2) -> bool:
     if not host:
         return False
     bri = max(1, min(255, int(round(max(0, min(100, int(pct))) * 255 / 100.0))))
-    payload = json.dumps({"bri": bri}).encode("utf-8")
+    payload = json.dumps({"bri": bri, "lor": 0}).encode("utf-8")
     req = urllib.request.Request(
         f"http://{host}/json/state",
         data=payload,
@@ -869,6 +869,9 @@ class HyperHDRManager:
             self._client.set_component("GRABBER", True)
             self._client.set_component("SYSTEMGRABBER", True)
             self.state["ambilight_grabber"] = True
+            wled_ip = str(self.cfg.get("ambilight_wled_ip") or "").strip()
+            if wled_ip:
+                set_wled_http_brightness(wled_ip, int(self.state.get("ambilight_brightness", 100)))
         elif mode_clean == "Tęcza":
             native = self._find_native_effect(("rainbow swirl", "rainbow mood", "rainbow"))
             if native and self._client.set_effect(native, priority=50):

@@ -148,12 +148,45 @@ def play_wav_on_device(wav_path: Path, output_device_id: str = "") -> bool:
                 subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, check=False)
                 return True
         else:
-            import winsound
-            winsound.PlaySound(str(wav_path), winsound.SND_FILENAME)
+            if wav_path.suffix.lower() == ".wav":
+                import winsound
+                winsound.PlaySound(str(wav_path), winsound.SND_FILENAME)
+                return True
+            # Native Windows WinMM MCI playback for MP3 / OGG / M4A (zero extra dependencies!)
+            import ctypes
+            winmm = ctypes.windll.winmm
+            alias = f"dl_tts_{os.getpid()}_{int(time.monotonic() * 1000) % 100000}"
+            pstr = str(wav_path).replace('"', "")
+            winmm.mciSendStringW(f'open "{pstr}" type mpegvideo alias {alias}', None, 0, None)
+            winmm.mciSendStringW(f"play {alias} wait", None, 0, None)
+            winmm.mciSendStringW(f"close {alias}", None, 0, None)
             return True
     except Exception as ex:
         log.warning("play_wav_on_device error: %s", ex)
     return False
+
+
+def _detect_audio_ext(url: str, content_type: str, data: bytes) -> str:
+    """Detect real audio extension from magic bytes, HTTP Content-Type, or URL suffix."""
+    if data.startswith(b"RIFF") and b"WAVE" in data[:16]:
+        return ".wav"
+    if data.startswith(b"OggS"):
+        return ".ogg"
+    if data.startswith(b"fLaC"):
+        return ".flac"
+    if data.startswith(b"ID3") or (len(data) >= 2 and data[0] == 0xFF and (data[1] & 0xE0) == 0xE0):
+        return ".mp3"
+    ct = (content_type or "").lower()
+    if "mpeg" in ct or "mp3" in ct:
+        return ".mp3"
+    if "ogg" in ct:
+        return ".ogg"
+    if "flac" in ct:
+        return ".flac"
+    if "wav" in ct:
+        return ".wav"
+    ext = Path(urllib.parse.urlparse(url).path).suffix.lower()
+    return ext if ext in (".wav", ".mp3", ".ogg", ".flac", ".m4a") else ".mp3"
 
 
 def play_audio_url(url: str, output_device_id: str = "", ha_url: str = "", ha_token: str = "") -> bool:
@@ -166,14 +199,14 @@ def play_audio_url(url: str, output_device_id: str = "", ha_url: str = "", ha_to
     headers = {}
     if ha_token and ha_url and full_url.startswith(ha_url.rstrip("/")):
         headers["Authorization"] = f"Bearer {ha_token}"
-    ext = Path(urllib.parse.urlparse(full_url).path).suffix or ".wav"
-    if ext.lower() not in (".wav", ".mp3", ".ogg", ".flac", ".m4a"):
-        ext = ".wav"
     tmp_path = None
     try:
         req = urllib.request.Request(full_url, headers=headers)
         with urllib.request.urlopen(req, timeout=10) as resp:
+            ctype = resp.headers.get("Content-Type", "")
             data = resp.read(15 * 1024 * 1024)
+        ext = _detect_audio_ext(full_url, ctype, data)
+        log.info("Playing TTS audio (%s, %d bytes, out=%s)", ext, len(data), output_device_id or "default")
         with tempfile.NamedTemporaryFile(prefix="desklink_tts_", suffix=ext, delete=False) as tf:
             tf.write(data)
             tmp_path = Path(tf.name)
@@ -187,6 +220,72 @@ def play_audio_url(url: str, output_device_id: str = "", ha_url: str = "", ha_to
                 tmp_path.unlink(missing_ok=True)
             except Exception:
                 pass
+
+
+class _WinMicRecorder:
+    """Pure-ctypes WinMM 16kHz mono 16-bit PCM microphone recorder for Windows (0 extra deps)."""
+
+    def __init__(self, device_id: str = "", chunk_ms: int = 80) -> None:
+        import ctypes
+        from ctypes import wintypes
+
+        self._ctypes = ctypes
+        self._winmm = ctypes.windll.winmm
+        self._hwi = wintypes.HANDLE()
+        self._chunk_bytes = int(16000 * 2 * chunk_ms / 1000)
+        dev_num = int(device_id) if str(device_id).isdigit() else 0xFFFFFFFF  # WAVE_MAPPER
+
+        class WAVEFORMATEX(ctypes.Structure):
+            _fields_ = [
+                ("wFormatTag", wintypes.WORD),
+                ("nChannels", wintypes.WORD),
+                ("nSamplesPerSec", wintypes.DWORD),
+                ("nAvgBytesPerSec", wintypes.DWORD),
+                ("nBlockAlign", wintypes.WORD),
+                ("wBitsPerSample", wintypes.WORD),
+                ("cbSize", wintypes.WORD),
+            ]
+
+        class WAVEHDR(ctypes.Structure):
+            _fields_ = [
+                ("lpData", ctypes.c_char_p),
+                ("dwBufferLength", wintypes.DWORD),
+                ("dwBytesRecorded", wintypes.DWORD),
+                ("dwUser", ctypes.c_void_p),
+                ("dwFlags", wintypes.DWORD),
+                ("dwLoops", wintypes.DWORD),
+                ("lpNext", ctypes.c_void_p),
+                ("reserved", ctypes.c_void_p),
+            ]
+
+        self._WAVEHDR = WAVEHDR
+        wfx = WAVEFORMATEX(1, 1, 16000, 32000, 2, 16, 0)
+        res = self._winmm.waveInOpen(ctypes.byref(self._hwi), dev_num, ctypes.byref(wfx), 0, 0, 0)
+        if res != 0:
+            raise OSError(f"waveInOpen failed (err={res})")
+        self._winmm.waveInStart(self._hwi)
+
+    def read_chunk(self) -> bytes:
+        c = self._ctypes
+        buf = c.create_string_buffer(self._chunk_bytes)
+        hdr = self._WAVEHDR()
+        hdr.lpData = c.cast(buf, c.c_char_p)
+        hdr.dwBufferLength = self._chunk_bytes
+        self._winmm.waveInPrepareHeader(self._hwi, c.byref(hdr), c.sizeof(hdr))
+        self._winmm.waveInAddBuffer(self._hwi, c.byref(hdr), c.sizeof(hdr))
+        deadline = time.monotonic() + 1.0
+        while not (hdr.dwFlags & 0x00000001) and time.monotonic() < deadline:  # WHDR_DONE
+            time.sleep(0.01)
+        self._winmm.waveInUnprepareHeader(self._hwi, c.byref(hdr), c.sizeof(hdr))
+        return buf.raw[: int(hdr.dwBytesRecorded)]
+
+    def close(self) -> None:
+        try:
+            self._winmm.waveInStop(self._hwi)
+            self._winmm.waveInReset(self._hwi)
+            self._winmm.waveInClose(self._hwi)
+        except Exception:
+            pass
 
 
 # ---------------------------------------------------------------------------
@@ -434,8 +533,17 @@ class HaVoiceManager:
                         if not chunk:
                             break
                         on_level(measure_mic_level_rms(chunk))
+                elif sys.platform == "win32":
+                    wrec = _WinMicRecorder(input_device_id, chunk_ms=50)
+                    try:
+                        while not self._mic_test_stop.is_set() and time.monotonic() < deadline:
+                            chunk = wrec.read_chunk()
+                            if not chunk:
+                                break
+                            on_level(measure_mic_level_rms(chunk))
+                    finally:
+                        wrec.close()
                 else:
-                    # Fallback visual pulse when no parec available
                     on_level(0.0)
             except Exception as ex:
                 log.debug("Mic VU test error: %s", ex)
@@ -527,6 +635,27 @@ class HaVoiceManager:
                     ws.send_binary(bytes([int(handler_id)]))
                     rec_proc.terminate()
                     rec_proc = None
+                elif sys.platform == "win32":
+                    wrec = _WinMicRecorder(mic_id, chunk_ms=100)
+                    try:
+                        heard_speech = False
+                        silent_chunks = 0
+                        for _ in range(60):
+                            chunk = wrec.read_chunk()
+                            if not chunk:
+                                break
+                            ws.send_binary(bytes([int(handler_id)]) + chunk)
+                            lvl = measure_mic_level_rms(chunk)
+                            if lvl > 0.08:
+                                heard_speech = True
+                                silent_chunks = 0
+                            elif heard_speech:
+                                silent_chunks += 1
+                                if silent_chunks >= 13:
+                                    break
+                        ws.send_binary(bytes([int(handler_id)]))
+                    finally:
+                        wrec.close()
 
                 self.state["voice_listening"] = False
                 self._on_ui_refresh()
@@ -568,6 +697,5 @@ class HaVoiceManager:
                     self._busy_lock.release()
                 except RuntimeError:
                     pass
-                self._busy_lock.release()
 
         threading.Thread(target=_worker, daemon=True, name="DeskLinkAssist").start()
