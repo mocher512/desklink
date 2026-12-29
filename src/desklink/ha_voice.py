@@ -524,10 +524,17 @@ class HaVoiceManager:
             proc = None
             try:
                 if sys.platform != "win32" and shutil.which("parec"):
-                    cmd = ["parec", "--format=s16le", "--rate=16000", "--channels=1", "--latency-msec=40"]
+                    cmd = [
+                        "parec",
+                        "--format=s16le",
+                        "--rate=16000",
+                        "--channels=1",
+                        "--latency-msec=25",
+                        "--process-time-msec=20",
+                    ]
                     if input_device_id:
                         cmd.extend(["--device", input_device_id])
-                    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
                     while not self._mic_test_stop.is_set() and time.monotonic() < deadline:
                         chunk = proc.stdout.read(1280) if proc.stdout else b""
                         if not chunk:

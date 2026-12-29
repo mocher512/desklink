@@ -601,7 +601,8 @@ class MqttAgent:
                     spec = SENSOR_BY_ID[sid]
                     ov = overrides.get(sid) if isinstance(overrides, dict) else None
                     ov = ov if isinstance(ov, dict) else {}
-                    max_age = float(ov.get("max_age", default_max_age if default_max_age is not None else spec.max_age))
+                    per_age = float(ov.get("max_age", spec.max_age))
+                    max_age = min(per_age, float(default_max_age)) if default_max_age is not None else per_age
                     fast_change = bool(ov.get("fast_change", True))
                     if fast_change:
                         raw_delta = ov.get("delta", spec.delta)

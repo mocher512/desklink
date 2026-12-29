@@ -57,6 +57,135 @@ def _load_font(size: int):
         return ImageFont.load_default()
 
 
+_PIXEL_FONT_3x5: dict[str, tuple[str, ...]] = {
+    "0": ("111", "101", "101", "101", "111"),
+    "1": ("010", "110", "010", "010", "111"),
+    "2": ("111", "001", "111", "100", "111"),
+    "3": ("111", "001", "111", "001", "111"),
+    "4": ("101", "101", "111", "001", "001"),
+    "5": ("111", "100", "111", "001", "111"),
+    "6": ("111", "100", "111", "101", "111"),
+    "7": ("111", "001", "001", "001", "001"),
+    "8": ("111", "101", "111", "101", "111"),
+    "9": ("111", "101", "111", "001", "111"),
+}
+
+
+def _win_tray_icon_size() -> int:
+    try:
+        sm = int(ctypes.windll.user32.GetSystemMetrics(49))  # SM_CXSMICON
+        if 16 <= sm <= 48:
+            return sm
+    except Exception:
+        pass
+    return 16
+
+
+def _make_win_pixel_tray_image(
+    val: int,
+    connected: bool,
+    auto_on: bool,
+    ambilight_on: bool,
+    *,
+    ha_enabled: bool,
+    wled_configured: bool,
+    wled_ok: bool,
+    wled_screen_mode: bool,
+    notif_configured: bool,
+    notif_muted: bool,
+    arylic_configured: bool,
+    arylic_ok: bool,
+    tv_configured: bool,
+    tv_ok: bool,
+    voice_listening: bool,
+) -> Image.Image:
+    """Windows-only native-resolution (SM_CXSMICON) pixel-sharp tray icon: 1px border + crisp digits + corner dots."""
+    size = _win_tray_icon_size()
+    img = Image.new("RGBA", (size, size), (0, 0, 0, 255))
+    draw = ImageDraw.Draw(img)
+
+    if voice_listening:
+        draw.rectangle([0, 0, size - 1, size - 1], fill=(10, 32, 52, 255), outline=(50, 173, 230, 255), width=1)
+        cx = size // 2
+        draw.rectangle([cx - 2, 3, cx + 2, size - 6], fill=(255, 255, 255, 255))
+        draw.line([(cx - 4, size - 5), (cx + 4, size - 5)], fill=(100, 210, 255, 255), width=1)
+        draw.line([(cx, size - 5), (cx, size - 3)], fill=(100, 210, 255, 255), width=1)
+        return img
+
+    ha_err = ha_enabled and not connected
+    local_err = (
+        (wled_configured and not wled_ok)
+        or (arylic_configured and not arylic_ok)
+        or (tv_configured and not tv_ok)
+    )
+    bg = (40, 10, 12, 255) if ha_err else (0, 0, 0, 255)
+    ring = (255, 69, 58, 255) if ha_err else ((255, 159, 10, 255) if local_err else (48, 209, 88, 255))
+    draw.rectangle([0, 0, size - 1, size - 1], fill=bg, outline=ring, width=1)
+
+    # Corner status dots (2x2 on 16px, 3x3 on >=24px)
+    dot = 3 if size >= 24 else 2
+    pad = 2
+    if wled_configured:
+        if not wled_ok:
+            tl = (255, 69, 58, 255)
+        elif ambilight_on and wled_screen_mode:
+            tl = (50, 210, 255, 255)
+        elif ambilight_on:
+            tl = (255, 214, 10, 255)
+        else:
+            tl = (95, 95, 105, 255)
+        draw.rectangle([pad, pad, pad + dot - 1, pad + dot - 1], fill=tl)
+
+    if auto_on:
+        draw.rectangle([size - pad - dot, pad, size - pad - 1, pad + dot - 1], fill=(48, 209, 88, 255))
+
+    if notif_configured:
+        bl = (255, 69, 58, 255) if notif_muted else (48, 209, 88, 255)
+        draw.rectangle([pad, size - pad - dot, pad + dot - 1, size - pad - 1], fill=bl)
+
+    if arylic_configured or tv_configured:
+        ok_br = (arylic_ok if arylic_configured else True) and (tv_ok if tv_configured else True)
+        br = (48, 209, 88, 255) if ok_br else (255, 69, 58, 255)
+        draw.rectangle([size - pad - dot, size - pad - dot, size - pad - 1, size - pad - 1], fill=br)
+
+    # Pixel-sharp centered brightness digits
+    text = str(max(0, min(100, int(val))))
+    if size <= 18 and len(text) <= 2:
+        total_w = len(text) * 4 - 1
+        ox = (size - total_w) // 2
+        oy = (size - 7) // 2
+        for ch in text:
+            g = _PIXEL_FONT_3x5.get(ch)
+            if not g:
+                continue
+            for r in range(5):
+                y_off = (0, 1, 3, 4, 6)[r]
+                h_seg = 2 if r in (1, 3) else 1
+                for c in range(3):
+                    if g[r][c] == "1":
+                        draw.rectangle([ox + c, oy + y_off, ox + c, oy + y_off + h_seg - 1], fill=(255, 255, 255, 255))
+            ox += 4
+    else:
+        scale = 2 if (size >= 24 and len(text) <= 2) else 1
+        cw, ch_h, gap = 3 * scale, 5 * scale, scale
+        total_w = len(text) * (cw + gap) - gap
+        ox = (size - total_w) // 2
+        oy = (size - ch_h) // 2
+        for ch in text:
+            g = _PIXEL_FONT_3x5.get(ch)
+            if not g:
+                continue
+            for r in range(5):
+                for c in range(3):
+                    if g[r][c] == "1":
+                        draw.rectangle(
+                            [ox + c * scale, oy + r * scale, ox + (c + 1) * scale - 1, oy + (r + 1) * scale - 1],
+                            fill=(255, 255, 255, 255),
+                        )
+            ox += cw + gap
+    return img
+
+
 def make_tray_image(
     val: int,
     connected: bool,
@@ -76,7 +205,25 @@ def make_tray_image(
     tv_ok: bool = True,
     voice_listening: bool = False,
 ) -> Image.Image:
-    """Render 64x64 RGBA tray icon with status border + large, crisp 4-corner badges."""
+    """Render tray icon (Windows: native 1px pixel-sharp + dots; Linux: crisp 64x64 with corner icons)."""
+    if sys.platform == "win32":
+        return _make_win_pixel_tray_image(
+            val,
+            connected,
+            auto_on,
+            ambilight_on,
+            ha_enabled=ha_enabled,
+            wled_configured=wled_configured,
+            wled_ok=wled_ok,
+            wled_screen_mode=wled_screen_mode,
+            notif_configured=notif_configured,
+            notif_muted=notif_muted,
+            arylic_configured=arylic_configured,
+            arylic_ok=arylic_ok,
+            tv_configured=tv_configured,
+            tv_ok=tv_ok,
+            voice_listening=voice_listening,
+        )
     size = 64
     img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
