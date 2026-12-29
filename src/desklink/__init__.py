@@ -1,3 +1,3 @@
 """DeskLink — Unified Cross-Platform Home Assistant MQTT Agent & Tray Controller."""
 
-__version__ = "1.3.0"
+__version__ = "1.3.1"

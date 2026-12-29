@@ -178,12 +178,12 @@ class AppleToggle(tk.Canvas):
         height: int = 20,
     ):
         super().__init__(parent, width=width, height=height, bg=bg, highlightthickness=0, bd=0, cursor="hand2")
-        self._w = width
-        self._h = height
+        self._tw = width
+        self._th = height
         self._on_color = on_color
         self._off_color = off_color
         self._command = command
-        self._var = variable if variable is not None else tk.BooleanVar(value=bool(value))
+        self._var = variable if variable is not None else tk.BooleanVar(master=parent, value=bool(value))
         self.bind("<Button-1>", self._on_click)
         self.bind("<Configure>", lambda _e: self._redraw())
         try:
@@ -210,7 +210,7 @@ class AppleToggle(tk.Canvas):
 
     def _redraw(self):
         self.delete("all")
-        w, h = self._w, self._h
+        w, h = self._tw, self._th
         on = bool(self._var.get())
         fill = self._on_color if on else self._off_color
         outline = "#4ADE80" if (on and self._on_color == APPLE_GREEN) else (
