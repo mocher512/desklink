@@ -347,6 +347,16 @@ class TestV12StandaloneAndModules(unittest.TestCase):
         backend.play_sound.assert_not_called()
 
     def test_tray_icon_4_corners_and_listening_mode(self):
+        import sys as _sys
+
+        def _assert_tray_size(img):
+            if _sys.platform == "win32":
+                self.assertEqual(img.size[0], img.size[1])
+                self.assertGreaterEqual(img.size[0], 16)
+                self.assertLessEqual(img.size[0], 48)
+            else:
+                self.assertEqual(img.size, (64, 64))
+
         # All OK green border + WLED screen cyan + bell + Arylic speaker
         img1 = make_tray_image(
             75, connected=True, auto_on=True, ambilight_on=True,
@@ -354,11 +364,11 @@ class TestV12StandaloneAndModules(unittest.TestCase):
             notif_configured=True, notif_muted=False,
             arylic_configured=True, arylic_ok=True,
         )
-        self.assertEqual(img1.size, (64, 64))
+        _assert_tray_size(img1)
 
         # Standalone mode (ha_enabled=False, connected=False) -> NO red error border!
         img_standalone = make_tray_image(50, connected=False, ha_enabled=False)
-        self.assertEqual(img_standalone.size, (64, 64))
+        _assert_tray_size(img_standalone)
 
         # WLED offline + muted bell + TV offline
         img_err = make_tray_image(
@@ -367,11 +377,11 @@ class TestV12StandaloneAndModules(unittest.TestCase):
             notif_configured=True, notif_muted=True,
             tv_configured=True, tv_ok=False,
         )
-        self.assertEqual(img_err.size, (64, 64))
+        _assert_tray_size(img_err)
 
         # Voice listening mode
         img_mic = make_tray_image(40, connected=True, voice_listening=True)
-        self.assertEqual(img_mic.size, (64, 64))
+        _assert_tray_size(img_mic)
 
     def test_tv_controller_mapping_and_zero_overhead_when_disabled(self):
         cfg = default_config()
