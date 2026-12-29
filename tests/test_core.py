@@ -525,7 +525,7 @@ class TestRefactorRegressions(unittest.TestCase):
         self.assertEqual(
             calls,
             [
-                ("192.168.1.53", {"on": False, "lor": 0}),
+                ("192.168.1.53", {"on": False, "lor": 2}),
                 ("192.168.1.53", {"on": True, "lor": 0}),
             ],
         )
