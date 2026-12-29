@@ -180,8 +180,22 @@ def load_config(config_path: Path | None = None) -> dict[str, Any]:
 def save_config(cfg: dict[str, Any], config_path: Path | None = None) -> Path:
     path = config_path or (get_app_dir() / "config.json")
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+    data = json.dumps(cfg, indent=2, ensure_ascii=False)
+    tmp_path = path.with_name(f".{path.name}.tmp")
+    try:
+        tmp_path.write_text(data, encoding="utf-8")
+        tmp_path.replace(path)
+    except Exception:
+        path.write_text(data, encoding="utf-8")
     return path
+
+
+def update_config(updates: dict[str, Any], config_path: Path | None = None) -> dict[str, Any]:
+    """Load config from disk, merge `updates`, save back, and return the updated dict."""
+    disk = load_config(config_path)
+    disk.update(updates)
+    save_config(disk, config_path)
+    return disk
 
 
 def resolve_identity(cfg: dict[str, Any]) -> dict[str, Any]:

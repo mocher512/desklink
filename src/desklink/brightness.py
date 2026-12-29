@@ -7,7 +7,7 @@ import time
 from typing import Callable, Optional
 
 from desklink.backends.base import MonitorInfo, PlatformBackend
-from desklink.config import load_config, save_config
+from desklink.config import update_config
 from desklink.state import AppState
 
 log = logging.getLogger("desklink.brightness")
@@ -26,21 +26,15 @@ def get_brightness_calibration(cfg: dict) -> dict:
     except Exception:
         ext_mult = 1.0
 
+    def _clamp_pair(lo_key: str, hi_key: str) -> tuple[int, int]:
+        lo = _clamp_int(lo_key, 0, 0, 100)
+        hi = _clamp_int(hi_key, 100, 0, 100)
+        return (hi, lo) if lo > hi else (lo, hi)
+
     ext_off = _clamp_int("bri_ext_offset", 0, -100, 100)
-    ext_min = _clamp_int("bri_ext_min", 0, 0, 100)
-    ext_max = _clamp_int("bri_ext_max", 100, 0, 100)
-    if ext_min > ext_max:
-        ext_min, ext_max = ext_max, ext_min
-
-    lap_min = _clamp_int("bri_laptop_min", 0, 0, 100)
-    lap_max = _clamp_int("bri_laptop_max", 100, 0, 100)
-    if lap_min > lap_max:
-        lap_min, lap_max = lap_max, lap_min
-
-    sys_min = _clamp_int("bri_sys_min", 0, 0, 100)
-    sys_max = _clamp_int("bri_sys_max", 100, 0, 100)
-    if sys_min > sys_max:
-        sys_min, sys_max = sys_max, sys_min
+    ext_min, ext_max = _clamp_pair("bri_ext_min", "bri_ext_max")
+    lap_min, lap_max = _clamp_pair("bri_laptop_min", "bri_laptop_max")
+    sys_min, sys_max = _clamp_pair("bri_sys_min", "bri_sys_max")
 
     return {
         "ext_offset": ext_off,
@@ -147,9 +141,7 @@ class BrightnessController:
         }
         self.cfg.update(updates)
         try:
-            disk = load_config(self._config_path)
-            disk.update(updates)
-            save_config(disk, self._config_path)
+            update_config(updates, self._config_path)
         except Exception as ex:
             log.error("Save brightness calibration error: %s", ex)
         self._publish("bri_sys_min", str(clean["sys_min"]), True)
@@ -261,6 +253,20 @@ class BrightnessController:
         threading.Thread(target=self._smooth_fast_worker, name="bri-fast", daemon=True).start()
         threading.Thread(target=self._smooth_ext_worker, name="bri-ext", daemon=True).start()
 
+    def _notify_changed(self, val: int) -> None:
+        if self.on_brightness_changed is not None:
+            try:
+                self.on_brightness_changed(val)
+            except Exception:
+                pass
+
+    def _publish_brightness_state(self, force_laptop: bool = False) -> None:
+        self._publish("brightness", str(self.state["bri_all"]), True)
+        if force_laptop or self.state["has_laptop"]:
+            self._publish("brightness_laptop", str(self.state["bri_laptop"]), True)
+        if self.state["has_ext"]:
+            self._publish("brightness_lg", str(self.state["bri_ext"]), True)
+
     def _smooth_fast_worker(self) -> None:
         seen_seq = -1
         pending_mqtt = False
@@ -285,20 +291,12 @@ class BrightnessController:
                     lap_pct = self._map_for_mon(laptop_mon, val, cal)
                     self.last_write_ts = time.monotonic()
                     self._write_mon(laptop_mon, lap_pct)
-                if self.on_brightness_changed is not None:
-                    try:
-                        self.on_brightness_changed(val)
-                    except Exception:
-                        pass
+                self._notify_changed(val)
                 pending_mqtt = True
             elif pending_mqtt:
                 # 180ms of quiet -> publish final settled values to MQTT once
                 pending_mqtt = False
-                self._publish("brightness", str(self.state["bri_all"]), True)
-                if self.state["has_laptop"]:
-                    self._publish("brightness_laptop", str(self.state["bri_laptop"]), True)
-                if self.state["has_ext"]:
-                    self._publish("brightness_lg", str(self.state["bri_ext"]), True)
+                self._publish_brightness_state()
 
     def _smooth_ext_worker(self) -> None:
         seen_seq = -1
@@ -436,16 +434,8 @@ class BrightnessController:
             self.state["monitor_values"] = mvals
 
         self._on_ui_refresh()
-        if self.on_brightness_changed is not None:
-            try:
-                self.on_brightness_changed(self.state["bri_all"])
-            except Exception:
-                pass
-        self._publish("brightness", str(self.state["bri_all"]), True)
-        if self.state["has_laptop"]:
-            self._publish("brightness_laptop", str(self.state["bri_laptop"]), True)
-        if self.state["has_ext"]:
-            self._publish("brightness_lg", str(self.state["bri_ext"]), True)
+        self._notify_changed(self.state["bri_all"])
+        self._publish_brightness_state()
 
     def handle_laptop_fn_change(self, cur_laptop: int, delta: int) -> None:
         """Proportionally sync external monitor when user presses laptop Fn brightness keys."""
@@ -475,21 +465,12 @@ class BrightnessController:
                 if self._write_mon(m, new_ext):
                     self.state["bri_ext"] = new_ext
         self._on_ui_refresh()
-        if self.on_brightness_changed is not None:
-            try:
-                self.on_brightness_changed(self.state["bri_all"])
-            except Exception:
-                pass
-        self._publish("brightness", str(self.state["bri_all"]), True)
-        self._publish("brightness_laptop", str(self.state["bri_laptop"]), True)
-        if self.state["has_ext"]:
-            self._publish("brightness_lg", str(self.state["bri_ext"]), True)
+        self._notify_changed(self.state["bri_all"])
+        self._publish_brightness_state(force_laptop=True)
 
     def _persist_auto_brightness(self, enabled: bool) -> None:
         try:
-            disk = load_config(self._config_path)
-            disk["auto_brightness"] = bool(enabled)
-            save_config(disk, self._config_path)
+            update_config({"auto_brightness": bool(enabled)}, self._config_path)
         except Exception:
             pass
 

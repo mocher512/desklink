@@ -98,7 +98,6 @@ class LinuxStatusNotifierTray:
         asyncio.run(self._serve())
 
     async def _serve(self) -> None:
-        from dbus_fast import Variant
         from dbus_fast.aio import MessageBus
         from dbus_fast.service import PropertyAccess, ServiceInterface, dbus_property, method, signal
 

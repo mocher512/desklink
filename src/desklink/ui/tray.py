@@ -18,7 +18,7 @@ from typing import Callable, Optional
 from PIL import Image, ImageDraw, ImageFont
 
 from desklink.ambilight import HyperHDRManager
-from desklink.brightness import BrightnessController, is_brightness_calibration_active, map_brightness
+from desklink.brightness import BrightnessController, is_brightness_calibration_active
 from desklink.mqtt_agent import MqttAgent
 from desklink.state import AppState
 
@@ -361,6 +361,33 @@ class TrayController:
         self._scroll_event = threading.Event()
         self._hook_proc_ref = None
 
+    def _is_tv_only(self) -> bool:
+        has_tv = bool(self.tv_ctrl and self.tv_ctrl.has_tv) or bool((self.cfg.get("tv_mqtt_prefix") or "").strip())
+        return has_tv and not self.state["has_laptop"] and not self.state["has_ext"]
+
+    def _make_click_debouncer(self, on_single: Callable[[], None], on_double: Callable[[], None]):
+        click_state: dict = {"last_ts": 0.0, "timer": None}
+
+        def _cancel() -> None:
+            if click_state["timer"] is not None:
+                click_state["timer"].cancel()
+                click_state["timer"] = None
+            click_state["last_ts"] = 0.0
+
+        def _on_click() -> None:
+            now = time.monotonic()
+            if (now - click_state["last_ts"]) < 0.35:
+                _cancel()
+                on_double()
+            else:
+                click_state["last_ts"] = now
+                t = threading.Timer(0.32, on_single)
+                t.daemon = True
+                click_state["timer"] = t
+                t.start()
+
+        return _on_click, _cancel
+
     def _toggle_auto_and_ambient(self) -> None:
         nxt = not self.state["auto_brightness"]
         self.brightness.set_auto_brightness(nxt, manual_pause=False)
@@ -393,7 +420,11 @@ class TrayController:
 
         icon._message = _fixed_message
         orig_on_notify = icon._on_notify
-        click_state: dict = {"last_up": 0.0, "timer": None, "ignore_next_up": False}
+        on_lmb_click, cancel_lmb = self._make_click_debouncer(
+            self._on_open_popup,
+            lambda: threading.Thread(target=self._toggle_auto_and_ambient, daemon=True).start(),
+        )
+        ignore_next_up = {"flag": False}
 
         def _wrapped_on_notify(wparam, lparam):
             if lparam == WM_MOUSEMOVE:
@@ -404,30 +435,15 @@ class TrayController:
                     _hover_state["y"] = pt.y
                 return 0
             if lparam == WM_LBUTTONDBLCLK:
-                if click_state["timer"] is not None:
-                    click_state["timer"].cancel()
-                    click_state["timer"] = None
-                click_state["last_up"] = 0.0
-                click_state["ignore_next_up"] = True
+                cancel_lmb()
+                ignore_next_up["flag"] = True
                 threading.Thread(target=self._toggle_auto_and_ambient, daemon=True).start()
                 return 0
             if lparam == WM_LBUTTONUP:
-                if click_state["ignore_next_up"]:
-                    click_state["ignore_next_up"] = False
+                if ignore_next_up["flag"]:
+                    ignore_next_up["flag"] = False
                     return 0
-                now = time.monotonic()
-                if (now - click_state["last_up"]) < 0.35:
-                    if click_state["timer"] is not None:
-                        click_state["timer"].cancel()
-                        click_state["timer"] = None
-                    click_state["last_up"] = 0.0
-                    threading.Thread(target=self._toggle_auto_and_ambient, daemon=True).start()
-                else:
-                    click_state["last_up"] = now
-                    t = threading.Timer(0.32, self._on_open_popup)
-                    t.daemon = True
-                    click_state["timer"] = t
-                    t.start()
+                on_lmb_click()
                 return 0
             if lparam == 0x0205:  # WM_RBUTTONUP -> Assist listen (if enabled) or main Popup
                 threading.Thread(target=self._handle_rmb, daemon=True).start()
@@ -470,8 +486,7 @@ class TrayController:
                     val = self._scroll_pending["val"]
                     self._scroll_pending["val"] = None
                 if val is not None:
-                    tv_only = bool((self.cfg.get("tv_mqtt_prefix") or "").strip()) and not self.state["has_laptop"] and not self.state["has_ext"]
-                    if tv_only:
+                    if self._is_tv_only():
                         self.mqtt_agent.set_tv_contrast(val)
                     else:
                         self.brightness.set_brightness_target("all", val)
@@ -488,8 +503,7 @@ class TrayController:
                                 ms = ctypes.cast(lParam, ctypes.POINTER(_MSLLHOOKSTRUCT)).contents
                                 delta = ctypes.c_short((ms.mouseData >> 16) & 0xFFFF).value
                                 step = 5 if delta > 0 else -5
-                                tv_only = bool((self.cfg.get("tv_mqtt_prefix") or "").strip()) and not self.state["has_laptop"] and not self.state["has_ext"]
-                                if tv_only:
+                                if self._is_tv_only():
                                     with self._scroll_lock:
                                         base_cur = self.state["tv_contrast"]
                                         cur = self._scroll_pending["val"] if self._scroll_pending["val"] is not None else base_cur
@@ -539,8 +553,7 @@ class TrayController:
             pass
 
     def _build_icon_and_tip(self) -> tuple[Image.Image, str]:
-        has_tv = bool(self.tv_ctrl and self.tv_ctrl.has_tv) or bool((self.cfg.get("tv_mqtt_prefix") or "").strip())
-        tv_only = has_tv and not self.state["has_laptop"] and not self.state["has_ext"]
+        tv_only = self._is_tv_only()
         cal_active = is_brightness_calibration_active(self.brightness.calibration())
         bri = self.state["tv_contrast"] if tv_only else (
             self.state["bri_all"] if (cal_active or not self.state["has_ext"]) else self.state["bri_ext"]
@@ -618,9 +631,7 @@ class TrayController:
 
     def _handle_linux_scroll(self, delta: int) -> None:
         step = 5 if delta > 0 else -5
-        has_tv = bool(self.tv_ctrl and self.tv_ctrl.has_tv) or bool((self.cfg.get("tv_mqtt_prefix") or "").strip())
-        tv_only = has_tv and not self.state["has_laptop"] and not self.state["has_ext"]
-        if tv_only:
+        if self._is_tv_only():
             nxt = max(0, min(100, int(self.state["tv_contrast"]) + step))
             self.state["tv_contrast"] = nxt
             if self.tv_ctrl is not None:
@@ -643,27 +654,12 @@ class TrayController:
                 from desklink.ui.linux_sni import LinuxStatusNotifierTray
 
                 img, tip = self._build_icon_and_tip()
-                click_state: dict = {"last_ts": 0.0, "timer": None}
-
-                def _on_linux_activate():
-                    now = time.monotonic()
-                    if (now - click_state["last_ts"]) < 0.35:
-                        if click_state["timer"] is not None:
-                            click_state["timer"].cancel()
-                            click_state["timer"] = None
-                        click_state["last_ts"] = 0.0
-                        self._toggle_auto_and_ambient()
-                    else:
-                        click_state["last_ts"] = now
-                        t = threading.Timer(0.32, self._on_open_popup)
-                        t.daemon = True
-                        click_state["timer"] = t
-                        t.start()
+                on_linux_activate, _ = self._make_click_debouncer(self._on_open_popup, self._toggle_auto_and_ambient)
 
                 self._sni = LinuxStatusNotifierTray(
                     title=tip,
                     initial_image=img,
-                    on_activate=_on_linux_activate,
+                    on_activate=on_linux_activate,
                     on_secondary_activate=self._toggle_auto_and_ambient,
                     on_scroll=self._handle_linux_scroll,
                     on_context_menu=self._handle_rmb,

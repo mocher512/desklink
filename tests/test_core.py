@@ -23,8 +23,8 @@ from desklink.arylic import ArylicBridge, ArylicClient
 from desklink.backends.base import NotificationRequest, PlatformBackend
 from desklink.backends.linux.telemetry import RaplReader, read_battery_power, read_drm_gpu, read_hwmon
 from desklink.backends.windows.display import parse_ddc_vcp_caps
-from desklink.brightness import compute_circadian_brightness, get_brightness_calibration, map_brightness
-from desklink.config import default_config, load_config, resolve_identity
+from desklink.brightness import BrightnessController, compute_circadian_brightness, get_brightness_calibration, map_brightness
+from desklink.config import default_config, load_config, resolve_identity, save_config, update_config
 from desklink.ha_voice import HaVoiceManager, measure_mic_level_rms
 from desklink.mqtt_agent import SmartPublisher
 from desklink.notifications import NotificationManager, parse_notification_payload
@@ -412,6 +412,107 @@ class TestV12StandaloneAndModules(unittest.TestCase):
         loud = struct.pack("<8h", *([12000, -12000] * 4))
         self.assertEqual(measure_mic_level_rms(silence), 0.0)
         self.assertGreater(measure_mic_level_rms(loud), 0.5)
+
+
+class TestRefactorRegressions(unittest.TestCase):
+    def test_update_config_merges_and_persists(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "sub" / "config.json"
+            base = default_config()
+            base["device_name"] = "TestPC"
+            base["auto_brightness"] = True
+            save_config(base, cfg_path)
+
+            updated = update_config({"auto_brightness": False, "notifications_muted": True}, cfg_path)
+            self.assertEqual(updated["device_name"], "TestPC")
+            self.assertFalse(updated["auto_brightness"])
+            self.assertTrue(updated["notifications_muted"])
+
+            reloaded = load_config(cfg_path)
+            self.assertEqual(reloaded["device_name"], "TestPC")
+            self.assertFalse(reloaded["auto_brightness"])
+            self.assertTrue(reloaded["notifications_muted"])
+
+    def test_adjust_brightness_smooth_coalesces_clamps_and_pauses_auto(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "config.json"
+            cfg = default_config()
+            cfg["auto_brightness"] = True
+            save_config(cfg, cfg_path)
+
+            state = AppState()
+            state["bri_all"] = 50
+            state["auto_brightness"] = True
+            backend = MagicMock(spec=PlatformBackend)
+            backend.list_monitors.return_value = []
+            published: list[tuple[str, str, bool]] = []
+            refreshed = []
+
+            ctrl = BrightnessController(
+                cfg,
+                state,
+                backend,
+                lambda k, v, r: published.append((k, v, r)),
+                lambda: refreshed.append(True),
+                config_path=cfg_path,
+            )
+
+            self.assertEqual(ctrl.adjust_brightness_smooth(5), 55)
+            self.assertEqual(ctrl.adjust_brightness_smooth(5), 60)
+            self.assertEqual(ctrl.adjust_brightness_smooth(100), 100)
+            self.assertEqual(ctrl.adjust_brightness_smooth(-200), 0)
+            self.assertFalse(state["auto_brightness"])
+            self.assertTrue(state["auto_paused"])
+            self.assertGreaterEqual(len(refreshed), 4)
+
+            # Wait briefly for fast worker to persist auto_brightness=False
+            deadline = time.monotonic() + 1.5
+            while time.monotonic() < deadline:
+                if load_config(cfg_path).get("auto_brightness") is False:
+                    break
+                time.sleep(0.02)
+            self.assertFalse(load_config(cfg_path)["auto_brightness"])
+            self.assertIn(("auto_brightness", "OFF", True), published)
+
+    def test_apple_toggle_does_not_clobber_tk_widget_w(self):
+        import ast
+
+        theme_path = Path(__file__).resolve().parent.parent / "src" / "desklink" / "ui" / "theme.py"
+        tree = ast.parse(theme_path.read_text(encoding="utf-8"), filename=str(theme_path))
+        toggle_cls = next(
+            (n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "AppleToggle"),
+            None,
+        )
+        self.assertIsNotNone(toggle_cls)
+        assigned_attrs = set()
+        for node in ast.walk(toggle_cls):
+            if isinstance(node, ast.Assign):
+                for t in node.targets:
+                    if isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id == "self":
+                        assigned_attrs.add(t.attr)
+        self.assertIn("_tw", assigned_attrs)
+        self.assertIn("_th", assigned_attrs)
+        self.assertNotIn("_w", assigned_attrs)
+
+        # Also test live Tk instantiation when tkinter & a display are available
+        try:
+            import tkinter as tk
+            from desklink.ui.theme import AppleToggle
+
+            root = tk.Tk()
+            root.withdraw()
+        except Exception:
+            return
+        try:
+            tog = AppleToggle(root, value=True, width=38, height=20)
+            self.assertIsInstance(tog._w, str)
+            self.assertEqual(tog._tw, 38)
+            self.assertEqual(tog._th, 20)
+            self.assertTrue(tog.get())
+            tog.set(False)
+            self.assertFalse(tog.get())
+        finally:
+            root.destroy()
 
 
 if __name__ == "__main__":

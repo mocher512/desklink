@@ -289,12 +289,15 @@ class MqttAgent:
                 "command_topic": f"{pfx}/cmd/ambilight_restart", "payload_press": "PRESS",
             })
         else:
-            remove_disc("switch", "ambilight")
-            remove_disc("switch", "ambilight_grabber")
-            remove_disc("number", "ambilight_brightness")
-            remove_disc("select", "ambilight_mode")
-            remove_disc("switch", "ambilight_sync_brightness")
-            remove_disc("button", "ambilight_restart")
+            for comp, obj_id in (
+                ("switch", "ambilight"),
+                ("switch", "ambilight_grabber"),
+                ("number", "ambilight_brightness"),
+                ("select", "ambilight_mode"),
+                ("switch", "ambilight_sync_brightness"),
+                ("button", "ambilight_restart"),
+            ):
+                remove_disc(comp, obj_id)
 
         for bid, bname, bicon in [
             ("play_pause", "Play / Pause", "mdi:play-pause"),
@@ -502,22 +505,28 @@ class MqttAgent:
                         c.subscribe(f"{tv_pfx}/brightness")
                     self.publish_discovery()
                     self.smart.reset()
-                    c.publish(f"{self.prefix}/auto_brightness", "ON" if self.state["auto_brightness"] else "OFF", retain=True)
-                    c.publish(f"{self.prefix}/lg32_sync", "ON" if self.state["lg32_sync"] else "OFF", retain=True)
-                    c.publish(f"{self.prefix}/keep_awake", "ON" if self.state["keep_awake"] else "OFF", retain=True)
+                    for sw_key in (
+                        "auto_brightness",
+                        "lg32_sync",
+                        "keep_awake",
+                        "notifications_enabled",
+                        "notifications_muted",
+                        "notification_sounds",
+                    ):
+                        c.publish(f"{self.prefix}/{sw_key}", "ON" if self.state[sw_key] else "OFF", retain=True)
                     c.publish(f"{self.prefix}/display_on", "ON" if self.state["display_on"] else "OFF", qos=1, retain=True)
-                    c.publish(f"{self.prefix}/notifications_enabled", "ON" if self.state["notifications_enabled"] else "OFF", retain=True)
-                    c.publish(f"{self.prefix}/notifications_muted", "ON" if self.state["notifications_muted"] else "OFF", retain=True)
-                    c.publish(f"{self.prefix}/notification_sounds", "ON" if self.state["notification_sounds"] else "OFF", retain=True)
                     cal = self.brightness.calibration()
                     c.publish(f"{self.prefix}/bri_sys_min", str(cal["sys_min"]), retain=True)
                     c.publish(f"{self.prefix}/bri_sys_max", str(cal["sys_max"]), retain=True)
                     if self.ambilight.enabled:
-                        c.publish(f"{self.prefix}/ambilight", "ON" if self.state["ambilight_on"] else "OFF", retain=True)
-                        c.publish(f"{self.prefix}/ambilight_grabber", "ON" if self.state["ambilight_grabber"] else "OFF", retain=True)
-                        c.publish(f"{self.prefix}/ambilight_brightness", str(self.state["ambilight_brightness"]), retain=True)
-                        c.publish(f"{self.prefix}/ambilight_mode", str(self.state["ambilight_mode"]), retain=True)
-                        c.publish(f"{self.prefix}/ambilight_sync_brightness", "ON" if self.state["ambilight_sync_brightness"] else "OFF", retain=True)
+                        for sub, val in (
+                            ("ambilight", "ON" if self.state["ambilight_on"] else "OFF"),
+                            ("ambilight_grabber", "ON" if self.state["ambilight_grabber"] else "OFF"),
+                            ("ambilight_brightness", str(self.state["ambilight_brightness"])),
+                            ("ambilight_mode", str(self.state["ambilight_mode"])),
+                            ("ambilight_sync_brightness", "ON" if self.state["ambilight_sync_brightness"] else "OFF"),
+                        ):
+                            c.publish(f"{self.prefix}/{sub}", val, retain=True)
                     self._on_ui_refresh()
                 else:
                     log.error("MQTT connect failed: %s", reason_code)

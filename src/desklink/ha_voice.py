@@ -9,14 +9,11 @@ Zero overhead when disabled (`voice_tts_enabled == False and voice_assist_enable
 """
 from __future__ import annotations
 
-import asyncio
 import base64
-import hashlib
 import json
 import logging
 import math
 import os
-import re
 import shutil
 import socket
 import ssl
@@ -617,50 +614,36 @@ class HaVoiceManager:
                     return
 
                 # Record 16kHz mono PCM for up to 6s (stops early after 1.3s of silence once speech heard)
-                mic_id = str(self.cfg.get("voice_input_device") or "").strip()
-                if sys.platform != "win32" and shutil.which("parec"):
-                    cmd = ["parec", "--format=s16le", "--rate=16000", "--channels=1"]
-                    if mic_id:
-                        cmd.extend(["--device", mic_id])
-                    rec_proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                def _stream_chunks(read_chunk: Callable[[], bytes]) -> None:
                     heard_speech = False
                     silent_chunks = 0
                     for _ in range(60):  # max 6 seconds (100ms chunks)
-                        chunk = rec_proc.stdout.read(3200) if rec_proc.stdout else b""
+                        chunk = read_chunk()
                         if not chunk:
                             break
                         ws.send_binary(bytes([int(handler_id)]) + chunk)
-                        lvl = measure_mic_level_rms(chunk)
-                        if lvl > 0.08:
+                        if measure_mic_level_rms(chunk) > 0.08:
                             heard_speech = True
                             silent_chunks = 0
                         elif heard_speech:
                             silent_chunks += 1
                             if silent_chunks >= 13:
                                 break
-                    # Signal end of audio stream
                     ws.send_binary(bytes([int(handler_id)]))
+
+                mic_id = str(self.cfg.get("voice_input_device") or "").strip()
+                if sys.platform != "win32" and shutil.which("parec"):
+                    cmd = ["parec", "--format=s16le", "--rate=16000", "--channels=1"]
+                    if mic_id:
+                        cmd.extend(["--device", mic_id])
+                    rec_proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+                    _stream_chunks(lambda: rec_proc.stdout.read(3200) if rec_proc and rec_proc.stdout else b"")
                     rec_proc.terminate()
                     rec_proc = None
                 elif sys.platform == "win32":
                     wrec = _WinMicRecorder(mic_id, chunk_ms=100)
                     try:
-                        heard_speech = False
-                        silent_chunks = 0
-                        for _ in range(60):
-                            chunk = wrec.read_chunk()
-                            if not chunk:
-                                break
-                            ws.send_binary(bytes([int(handler_id)]) + chunk)
-                            lvl = measure_mic_level_rms(chunk)
-                            if lvl > 0.08:
-                                heard_speech = True
-                                silent_chunks = 0
-                            elif heard_speech:
-                                silent_chunks += 1
-                                if silent_chunks >= 13:
-                                    break
-                        ws.send_binary(bytes([int(handler_id)]))
+                        _stream_chunks(wrec.read_chunk)
                     finally:
                         wrec.close()
 

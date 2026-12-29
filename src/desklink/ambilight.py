@@ -8,6 +8,7 @@ Supports:
 """
 from __future__ import annotations
 
+import colorsys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -254,15 +255,13 @@ def map_wled_brightness(screen_pct: int, cfg: dict) -> int:
     return max(mn, min(mx, int(round(screen_pct * mul + off))))
 
 
-def set_wled_http_power(ip: str, on: bool, timeout: float = 1.2) -> bool:
-    """Directly turn WLED strip ON (lor=0) or OFF via http://<ip>/json/state."""
+def _post_wled_state(ip: str, body: dict[str, Any], timeout: float = 1.2) -> bool:
     host = (ip or "").strip()
     if not host:
         return False
-    payload = json.dumps({"on": True, "lor": 0} if on else {"on": False}).encode("utf-8")
     req = urllib.request.Request(
         f"http://{host}/json/state",
-        data=payload,
+        data=json.dumps(body).encode("utf-8"),
         headers={"Content-Type": "application/json"},
         method="POST",
     )
@@ -271,26 +270,17 @@ def set_wled_http_power(ip: str, on: bool, timeout: float = 1.2) -> bool:
             return resp.status == 200
     except Exception:
         return False
+
+
+def set_wled_http_power(ip: str, on: bool, timeout: float = 1.2) -> bool:
+    """Directly turn WLED strip ON (lor=0) or OFF via http://<ip>/json/state."""
+    return _post_wled_state(ip, {"on": True, "lor": 0} if on else {"on": False}, timeout=timeout)
 
 
 def set_wled_http_brightness(ip: str, pct: int, timeout: float = 1.2) -> bool:
     """Set WLED hardware brightness directly via http://<ip>/json/state (0..100 -> 0..255)."""
-    host = (ip or "").strip()
-    if not host:
-        return False
     bri = max(1, min(255, int(round(max(0, min(100, int(pct))) * 255 / 100.0))))
-    payload = json.dumps({"bri": bri, "lor": 0}).encode("utf-8")
-    req = urllib.request.Request(
-        f"http://{host}/json/state",
-        data=payload,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.status == 200
-    except Exception:
-        return False
+    return _post_wled_state(ip, {"bri": bri, "lor": 0}, timeout=timeout)
 
 
 def update_hyperhdr_db_device(
@@ -473,19 +463,6 @@ class HyperHDRClient:
         res = self.call({"command": "clear", "priority": priority, "tan": 1})
         return bool(res and res.get("success"))
 
-    def set_device_config(self, device_cfg: dict[str, Any]) -> bool:
-        """Apply LED output driver (USB Adalight or WLED IP) via HyperHDR JSON-RPC config API."""
-        res = self.call(
-            {
-                "command": "config",
-                "subcommand": "setconfig",
-                "config": {"device": device_cfg},
-                "tan": 1,
-            },
-            timeout=3.0,
-        )
-        return bool(res and res.get("success"))
-
 
 class HyperHDRManager:
     """Manages HyperHDR process lifecycle, presets/effects, brightness sync, and display-power auto-off."""
@@ -559,6 +536,16 @@ class HyperHDRManager:
             self._ps_proc = None
             return (0.0, 0.0)
 
+    def _wled_ip(self) -> str:
+        return str(self.cfg.get("ambilight_wled_ip") or "").strip()
+
+    def _wait_for_rpc(self) -> None:
+        for _ in range(10):
+            if self._client.get_server_info() is not None:
+                self.poll_status()
+                return
+            time.sleep(0.35)
+
     def db_path(self) -> Path:
         return get_app_dir() / "hyperhdr_data" / "db" / "hyperhdr.db"
 
@@ -627,12 +614,7 @@ class HyperHDRManager:
         ok_db, msg = self._write_transport_to_db()
         ok_start = self.start()
         if ok_db and ok_start:
-            # Wait briefly for JSON-RPC to come back up so status updates cleanly
-            for _ in range(10):
-                if self._client.get_server_info() is not None:
-                    self.poll_status()
-                    break
-                time.sleep(0.35)
+            self._wait_for_rpc()
             return (True, f"Zastosowano i zrestartowano HyperHDR ({msg})")
         if not ok_db:
             return (False, msg)
@@ -724,11 +706,7 @@ class HyperHDRManager:
         time.sleep(0.4)
         ok = self.start()
         if ok:
-            for _ in range(10):
-                if self._client.get_server_info() is not None:
-                    self.poll_status()
-                    break
-                time.sleep(0.35)
+            self._wait_for_rpc()
         return ok
 
     def _watchdog_loop(self) -> None:
@@ -781,8 +759,7 @@ class HyperHDRManager:
         led_on = comps.get("LEDDEVICE", False) and comps.get("ALL", True)
         grab_on = comps.get("GRABBER", False) or comps.get("SYSTEMGRABBER", False)
         # Keep DeskLink's direct WLED brightness if we are controlling WLED directly over IP
-        wled_ip = str(self.cfg.get("ambilight_wled_ip") or "").strip()
-        if wled_ip and self.cfg.get("ambilight_transport") == "ip":
+        if self._wled_ip() and self.cfg.get("ambilight_transport") == "ip":
             bri = int(self.state["ambilight_brightness"])
         else:
             adj = info.get("adjustment", [])
@@ -835,32 +812,13 @@ class HyperHDRManager:
         """Smooth rainbow hue cycle fallback if HyperHDR has no built-in rainbow effect."""
         self._effect_stop.clear()
 
-        def _hsv_to_rgb(h: float) -> tuple[int, int, int]:
-            i = int(h * 6.0)
-            f = (h * 6.0) - i
-            q = 1.0 - f
-            i %= 6
-            if i == 0:
-                r, g, b = 1.0, f, 0.0
-            elif i == 1:
-                r, g, b = q, 1.0, 0.0
-            elif i == 2:
-                r, g, b = 0.0, 1.0, f
-            elif i == 3:
-                r, g, b = 0.0, q, 1.0
-            elif i == 4:
-                r, g, b = f, 0.0, 1.0
-            else:
-                r, g, b = 1.0, 0.0, q
-            return int(r * 255), int(g * 255), int(b * 255)
-
         def _worker() -> None:
             hue = 0.0
             while not self._effect_stop.is_set() and not self._stop_event.is_set():
                 if not self.state.get("ambilight_on", False):
                     break
-                r, g, b = _hsv_to_rgb(hue)
-                self._client.set_color(r, g, b, priority=50)
+                rf, gf, bf = colorsys.hsv_to_rgb(hue, 1.0, 1.0)
+                self._client.set_color(int(rf * 255), int(gf * 255), int(bf * 255), priority=50)
                 hue = (hue + 0.015) % 1.0
                 self._effect_stop.wait(0.12)
 
@@ -888,7 +846,7 @@ class HyperHDRManager:
             self._client.set_component("GRABBER", True)
             self._client.set_component("SYSTEMGRABBER", True)
             self.state["ambilight_grabber"] = True
-            wled_ip = str(self.cfg.get("ambilight_wled_ip") or "").strip()
+            wled_ip = self._wled_ip()
             if wled_ip:
                 set_wled_http_brightness(wled_ip, int(self.state.get("ambilight_brightness", 100)))
         elif mode_clean == "Tęcza":
@@ -945,7 +903,7 @@ class HyperHDRManager:
             self._effect_stop.set()
         ok1 = self._client.set_component("ALL", on)
         ok2 = self._client.set_component("LEDDEVICE", on)
-        wled_ip = str(self.cfg.get("ambilight_wled_ip") or "").strip()
+        wled_ip = self._wled_ip()
         ok_http = set_wled_http_power(wled_ip, bool(on)) if wled_ip else False
         if ok1 or ok2 or ok_http:
             self.state["ambilight_on"] = bool(on)
@@ -975,7 +933,7 @@ class HyperHDRManager:
             return False
         val = max(0, min(100, int(round(float(pct)))))
         ok_rpc = self._client.set_brightness(val)
-        wled_ip = str(self.cfg.get("ambilight_wled_ip") or "").strip()
+        wled_ip = self._wled_ip()
         ok_http = set_wled_http_brightness(wled_ip, val) if wled_ip else False
         if ok_rpc or ok_http:
             self.state["ambilight_brightness"] = val
@@ -984,44 +942,39 @@ class HyperHDRManager:
             return True
         return False
 
+    def _turn_off_for_power_event(self, reason: str) -> None:
+        self._effect_stop.set()
+        if self.state.get("ambilight_on"):
+            self.state["ambilight_paused_by_display"] = True
+        self._client.set_component("LEDDEVICE", False)
+        wled_ip = self._wled_ip()
+        if wled_ip:
+            set_wled_http_power(wled_ip, False)
+        self.state["ambilight_on"] = False
+        self._publish("ambilight", "OFF", True)
+        log.info("Ambilight turned OFF (%s)", reason)
+
     def on_display_power_change(self, display_on: bool) -> None:
         if not self.enabled or not self.cfg.get("ambilight_auto_off_on_display_off", True):
             return
-        wled_ip = str(self.cfg.get("ambilight_wled_ip") or "").strip()
         if not display_on:
-            self._effect_stop.set()
-            if self.state.get("ambilight_on"):
-                self.state["ambilight_paused_by_display"] = True
-            self._client.set_component("LEDDEVICE", False)
+            self._turn_off_for_power_event("display turned OFF")
+            return
+        if self.state.get("ambilight_paused_by_display") and self.cfg.get("ambilight_auto_resume", True):
+            self.state["ambilight_paused_by_display"] = False
+            self._client.set_component("ALL", True)
+            self._client.set_component("LEDDEVICE", True)
+            wled_ip = self._wled_ip()
             if wled_ip:
-                set_wled_http_power(wled_ip, False)
-            self.state["ambilight_on"] = False
-            self._publish("ambilight", "OFF", True)
-            log.info("Ambilight turned OFF (display turned OFF)")
-        else:
-            if self.state.get("ambilight_paused_by_display") and self.cfg.get("ambilight_auto_resume", True):
-                self.state["ambilight_paused_by_display"] = False
-                self._client.set_component("ALL", True)
-                self._client.set_component("LEDDEVICE", True)
-                if wled_ip:
-                    set_wled_http_power(wled_ip, True)
-                self.state["ambilight_on"] = True
-                if self.state.get("ambilight_mode") != "Ekran (Ambilight)":
-                    self.set_mode(self.state["ambilight_mode"])
-                self._publish("ambilight", "ON", True)
-                log.info("Ambilight resumed (display turned ON)")
+                set_wled_http_power(wled_ip, True)
+            self.state["ambilight_on"] = True
+            if self.state.get("ambilight_mode") != "Ekran (Ambilight)":
+                self.set_mode(self.state["ambilight_mode"])
+            self._publish("ambilight", "ON", True)
+            log.info("Ambilight resumed (display turned ON)")
 
     def on_suspend(self) -> None:
         """Turn off HyperHDR + physical WLED strip when sleeping, hibernating, or shutting down."""
         if not self.enabled or not self.cfg.get("ambilight_auto_off_on_display_off", True):
             return
-        self._effect_stop.set()
-        if self.state.get("ambilight_on"):
-            self.state["ambilight_paused_by_display"] = True
-        self._client.set_component("LEDDEVICE", False)
-        wled_ip = str(self.cfg.get("ambilight_wled_ip") or "").strip()
-        if wled_ip:
-            set_wled_http_power(wled_ip, False)
-        self.state["ambilight_on"] = False
-        self._publish("ambilight", "OFF", True)
-        log.info("Ambilight + WLED turned OFF before suspend/hibernate/shutdown")
+        self._turn_off_for_power_event("before suspend/hibernate/shutdown")
