@@ -487,6 +487,13 @@ class BrightnessController:
         self._on_ui_refresh()
 
     def set_lg32_sync(self, enabled: bool) -> None:
-        self.state["lg32_sync"] = bool(enabled)
-        self._publish("lg32_sync", "ON" if enabled else "OFF", True)
+        val = bool(enabled)
+        self.state["lg32_sync"] = val
+        self.state["ambilight_sync_brightness"] = val
+        self.cfg["ambilight_sync_brightness"] = val
+        payload = "ON" if val else "OFF"
+        self._publish("lg32_sync", payload, True)
+        self._publish("ambilight_sync_brightness", payload, True)
+        if val:
+            self._notify_changed(self.state["bri_all"])
         self._on_ui_refresh()

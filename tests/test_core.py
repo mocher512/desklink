@@ -514,6 +514,49 @@ class TestRefactorRegressions(unittest.TestCase):
         finally:
             root.destroy()
 
+    def test_wled_http_power_always_clears_live_override(self):
+        from unittest import mock
+        from desklink import ambilight as ambi_mod
+
+        calls = []
+        with mock.patch.object(ambi_mod, "_post_wled_state", side_effect=lambda ip, body, timeout=1.2: calls.append((ip, body)) or True):
+            self.assertTrue(ambi_mod.set_wled_http_power("192.168.1.53", False))
+            self.assertTrue(ambi_mod.set_wled_http_power("192.168.1.53", True))
+        self.assertEqual(
+            calls,
+            [
+                ("192.168.1.53", {"on": False, "lor": 0}),
+                ("192.168.1.53", {"on": True, "lor": 0}),
+            ],
+        )
+
+    def test_sync_brightness_and_lg32_sync_stay_consistent(self):
+        from unittest import mock
+        from desklink.ambilight import HyperHDRManager
+
+        cfg = default_config()
+        cfg["ambilight_enabled"] = False
+        state = AppState()
+        published = []
+        pub = lambda t, p, r=True: published.append((t, p, r))
+
+        backend = mock.MagicMock()
+        bri = BrightnessController(cfg, state, backend, pub, lambda: None)
+        ambi = HyperHDRManager(cfg, state, pub, lambda: None)
+
+        ambi.set_sync_brightness(False)
+        self.assertFalse(state["ambilight_sync_brightness"])
+        self.assertFalse(state["lg32_sync"])
+        self.assertIn(("ambilight_sync_brightness", "OFF", True), published)
+        self.assertIn(("lg32_sync", "OFF", True), published)
+
+        published.clear()
+        bri.set_lg32_sync(True)
+        self.assertTrue(state["lg32_sync"])
+        self.assertTrue(state["ambilight_sync_brightness"])
+        self.assertIn(("lg32_sync", "ON", True), published)
+        self.assertIn(("ambilight_sync_brightness", "ON", True), published)
+
 
 if __name__ == "__main__":
     unittest.main()

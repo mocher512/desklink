@@ -273,8 +273,8 @@ def _post_wled_state(ip: str, body: dict[str, Any], timeout: float = 1.2) -> boo
 
 
 def set_wled_http_power(ip: str, on: bool, timeout: float = 1.2) -> bool:
-    """Directly turn WLED strip ON (lor=0) or OFF via http://<ip>/json/state."""
-    return _post_wled_state(ip, {"on": True, "lor": 0} if on else {"on": False}, timeout=timeout)
+    """Directly turn WLED strip ON or OFF via http://<ip>/json/state (always clearing live_override)."""
+    return _post_wled_state(ip, {"on": bool(on), "lor": 0}, timeout=timeout)
 
 
 def set_wled_http_brightness(ip: str, pct: int, timeout: float = 1.2) -> bool:
@@ -884,10 +884,13 @@ class HyperHDRManager:
     def set_sync_brightness(self, linked: bool) -> None:
         val = bool(linked)
         self.state["ambilight_sync_brightness"] = val
+        self.state["lg32_sync"] = val
         self.cfg["ambilight_sync_brightness"] = val
-        self._publish("ambilight_sync_brightness", "ON" if val else "OFF", True)
+        payload = "ON" if val else "OFF"
+        self._publish("ambilight_sync_brightness", payload, True)
+        self._publish("lg32_sync", payload, True)
         if val and self.enabled:
-            self.set_brightness(self.state["bri_all"])
+            self.set_brightness(map_wled_brightness(self.state["bri_all"], self.cfg))
         self._on_ui_refresh()
 
     def on_screen_brightness_change(self, screen_pct: int) -> None:
