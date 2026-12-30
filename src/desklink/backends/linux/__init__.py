@@ -28,7 +28,7 @@ from desklink.backends.base import (
 from desklink.backends.linux.audio import LinuxAudio
 from desklink.backends.linux.display import LinuxDisplay
 from desklink.backends.linux.input import LinuxInput
-from desklink.backends.linux.notify import play_linux_sound, show_linux_notification
+from desklink.backends.linux.notify import close_linux_notification, play_linux_sound, show_linux_notification
 from desklink.backends.linux.telemetry import (
     RaplReader,
     read_battery_power,
@@ -446,6 +446,9 @@ class LinuxBackend(PlatformBackend):
     # --- Notifications ---
     def show_notification(self, req: NotificationRequest) -> bool:
         return show_linux_notification(req)
+
+    def close_notification(self, tag: str) -> bool:
+        return close_linux_notification(tag)
 
     def play_sound(self, sound: str) -> bool:
         return play_linux_sound(sound)

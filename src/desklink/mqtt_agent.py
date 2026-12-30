@@ -369,6 +369,10 @@ class MqttAgent:
 
     def stop(self) -> None:
         self._stop_event.set()
+        try:
+            self.notifier.stop()
+        except Exception:
+            pass
         if self.client:
             try:
                 if self.state["mqtt_connected"]:

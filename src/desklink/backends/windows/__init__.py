@@ -20,7 +20,7 @@ from desklink.backends.windows import display as win_display
 from desklink.backends.windows import input as win_input
 from desklink.backends.windows.audio import WindowsAudio
 from desklink.backends.windows.lhm_bridge import LhmBridge, find_lhm_dll, is_windows_admin
-from desklink.backends.windows.notify import play_windows_sound, show_windows_toast
+from desklink.backends.windows.notify import close_windows_toast, play_windows_sound, show_windows_toast
 from desklink.config import get_app_dir
 from desklink.sensors import SENSOR_CATALOG, get_required_hw_groups
 
@@ -381,6 +381,9 @@ class WindowsBackend(PlatformBackend):
     # --- Notifications ---
     def show_notification(self, req: NotificationRequest) -> bool:
         return show_windows_toast(req)
+
+    def close_notification(self, tag: str) -> bool:
+        return close_windows_toast(tag)
 
     def play_sound(self, sound: str) -> bool:
         return play_windows_sound(sound)

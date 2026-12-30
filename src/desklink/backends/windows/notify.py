@@ -1,7 +1,8 @@
-"""Windows native Toast notifications and sound playback (presets, local WAV/MP3, HTTP URL)."""
+"""Windows native Toast notifications (with Tag, ProgressBar & Clear) and sound playback."""
 from __future__ import annotations
 
 import logging
+import re
 import subprocess
 import tempfile
 import threading
@@ -13,26 +14,95 @@ from desklink.sound_gen import get_preset_wav
 
 log = logging.getLogger("desklink.win.notify")
 
+_WIN_TAG_LOCK = threading.Lock()
+_WIN_SEQ: dict[str, int] = {}
+_WIN_GROUP = "desklink"
+_WIN_APP_ID = "DeskLink"
+
 
 def _ps_escape(text: str) -> str:
     return (text or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("'", "''")
 
 
-def show_windows_toast(req: NotificationRequest) -> bool:
-    """Show native Windows 10/11 Toast notification using WinRT via hidden PowerShell."""
+def _ps_str_escape(text: str) -> str:
+    return (text or "").replace("'", "''")
+
+
+def _win_tag(tag: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_-]", "_", (tag or "").strip())
+    return cleaned[:64]
+
+
+def _next_seq(wtag: str) -> int:
+    with _WIN_TAG_LOCK:
+        seq = _WIN_SEQ.get(wtag, 0) + 1
+        _WIN_SEQ[wtag] = seq
+        return seq
+
+
+def _build_windows_toast_ps(req: NotificationRequest) -> str:
+    """Build PowerShell WinRT command for showing or updating a Toast notification."""
+    wtag = _win_tag(req.tag)
     title = _ps_escape(req.title or "Home Assistant")
     msg = _ps_escape(req.message or "")
-    ps = (
+    header = (
         "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; "
+        "[Windows.UI.Notifications.NotificationData, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; "
         "[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] > $null; "
-        f"$xml = '<toast><visual><binding template=\"ToastGeneric\"><text>{title}</text><text>{msg}</text></binding></visual>"
-        "<audio silent=\"true\"/></toast>'; "
-        "$doc = New-Object Windows.Data.Xml.Dom.XmlDocument; "
-        "$doc.LoadXml($xml); "
-        "$toast = New-Object Windows.UI.Notifications.ToastNotification $doc; "
-        "$notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('DeskLink'); "
-        "$notifier.Show($toast)"
+        f"$notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{_WIN_APP_ID}'); "
     )
+
+    if req.progress is not None and wtag:
+        seq = _next_seq(wtag)
+        prog_val = f"{max(0.0, min(1.0, req.progress)):.2f}"
+        val_str = _ps_str_escape(req.progress_text or f"{int(round(req.progress * 100))}%")
+        status_str = _ps_str_escape(req.message or "")
+        data_block = (
+            "$data = New-Object Windows.UI.Notifications.NotificationData; "
+            f"$data.SequenceNumber = [uint32]{seq}; "
+            f"$data.Values['progressValue'] = '{prog_val}'; "
+            f"$data.Values['progressValueString'] = '{val_str}'; "
+            f"$data.Values['progressStatus'] = '{status_str}'; "
+        )
+        if req.is_update:
+            return header + data_block + f"$notifier.Update($data, '{wtag}', '{_WIN_GROUP}') > $null"
+
+        xml = (
+            "<toast><visual><binding template=\"ToastGeneric\">"
+            f"<text>{title}</text>"
+            "<progress value=\"{progressValue}\" valueStringOverride=\"{progressValueString}\" status=\"{progressStatus}\" />"
+            "</binding></visual><audio silent=\"true\"/></toast>"
+        )
+        return (
+            header
+            + f"$xml = '{xml}'; "
+            + "$doc = New-Object Windows.Data.Xml.Dom.XmlDocument; $doc.LoadXml($xml); "
+            + "$toast = New-Object Windows.UI.Notifications.ToastNotification $doc; "
+            + f"$toast.Tag = '{wtag}'; $toast.Group = '{_WIN_GROUP}'; "
+            + data_block
+            + "$toast.Data = $data; "
+            + "$notifier.Show($toast)"
+        )
+
+    tag_lines = f"$toast.Tag = '{wtag}'; $toast.Group = '{_WIN_GROUP}'; " if wtag else ""
+    xml = (
+        "<toast><visual><binding template=\"ToastGeneric\">"
+        f"<text>{title}</text><text>{msg}</text>"
+        "</binding></visual><audio silent=\"true\"/></toast>"
+    )
+    return (
+        header
+        + f"$xml = '{xml}'; "
+        + "$doc = New-Object Windows.Data.Xml.Dom.XmlDocument; $doc.LoadXml($xml); "
+        + "$toast = New-Object Windows.UI.Notifications.ToastNotification $doc; "
+        + tag_lines
+        + "$notifier.Show($toast)"
+    )
+
+
+def show_windows_toast(req: NotificationRequest) -> bool:
+    """Show or update native Windows 10/11 Toast notification using WinRT via hidden PowerShell."""
+    ps = _build_windows_toast_ps(req)
     try:
         subprocess.Popen(
             ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps],
@@ -43,6 +113,30 @@ def show_windows_toast(req: NotificationRequest) -> bool:
         return True
     except Exception as ex:
         log.warning("Windows toast error: %s", ex)
+        return False
+
+
+def close_windows_toast(tag: str) -> bool:
+    """Remove an existing Windows Toast notification by Tag from Action Center."""
+    wtag = _win_tag(tag)
+    if not wtag:
+        return False
+    with _WIN_TAG_LOCK:
+        _WIN_SEQ.pop(wtag, None)
+    ps = (
+        "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; "
+        f"[Windows.UI.Notifications.ToastNotificationManager]::History.Remove('{wtag}', '{_WIN_GROUP}', '{_WIN_APP_ID}')"
+    )
+    try:
+        subprocess.Popen(
+            ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps],
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return True
+    except Exception as ex:
+        log.warning("Windows toast close error: %s", ex)
         return False
 
 

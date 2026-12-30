@@ -39,6 +39,13 @@ class NotificationRequest:
     urgency: str = "normal"  # "low", "normal", "critical"
     duration: int = 7
     popup: bool = False
+    tag: str = ""
+    chronometer: bool = False
+    when: Optional[float] = None  # Unix timestamp (seconds) of target end time
+    clear: bool = False
+    progress: Optional[float] = None  # 0.0..1.0
+    progress_text: str = ""  # e.g. "Pozostało 03:45"
+    is_update: bool = False  # True on periodic live-countdown refresh ticks
 
 
 @dataclass
@@ -182,6 +189,9 @@ class PlatformBackend:
 
     # --- Notifications & Sounds ---
     def show_notification(self, req: NotificationRequest) -> bool:
+        return False
+
+    def close_notification(self, tag: str) -> bool:
         return False
 
     def play_sound(self, sound: str) -> bool:

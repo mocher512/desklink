@@ -557,6 +557,143 @@ class TestRefactorRegressions(unittest.TestCase):
         self.assertIn(("lg32_sync", "ON", True), published)
         self.assertIn(("ambilight_sync_brightness", "ON", True), published)
 
+    def test_live_notification_parse_and_lifecycle(self):
+        import json as _json
+        import time as _time
+        from desklink.notifications import format_remaining_time
+
+        self.assertEqual(format_remaining_time(65), "01:05")
+        self.assertEqual(format_remaining_time(3661), "1:01:01")
+
+        target_when = _time.time() + 120
+        raw_start = _json.dumps({
+            "title": "Opiekacz się nagrzewa",
+            "message": "Szacowany koniec ok. 13:55",
+            "sound": "none",
+            "urgency": "low",
+            "popup": False,
+            "tag": "agd_postep_opiekacz",
+            "chronometer": True,
+            "when": int(target_when),
+        })
+        parsed = parse_notification_payload(raw_start)
+        self.assertEqual(parsed.tag, "agd_postep_opiekacz")
+        self.assertTrue(parsed.chronometer)
+        self.assertFalse(parsed.clear)
+        self.assertEqual(parsed.when, float(int(target_when)))
+
+        raw_clear = _json.dumps({
+            "title": "",
+            "message": "",
+            "tag": "agd_postep_opiekacz",
+            "clear": True,
+        })
+        parsed_clear = parse_notification_payload(raw_clear)
+        self.assertTrue(parsed_clear.clear)
+        self.assertEqual(parsed_clear.tag, "agd_postep_opiekacz")
+
+        backend = MagicMock(spec=PlatformBackend)
+        backend.show_notification.return_value = True
+        backend.close_notification.return_value = True
+        state = AppState()
+        mgr = NotificationManager(
+            {"notifications_enabled": True, "notification_sounds": True},
+            state,
+            backend,
+            tick_interval=0.04,
+        )
+        try:
+            self.assertTrue(mgr.handle_notify(raw_start))
+            _time.sleep(0.14)
+            # Initial call + at least 1 live update tick
+            self.assertGreaterEqual(backend.show_notification.call_count, 2)
+            first_req = backend.show_notification.call_args_list[0].args[0]
+            upd_req = backend.show_notification.call_args_list[1].args[0]
+            self.assertFalse(first_req.is_update)
+            self.assertTrue(upd_req.is_update)
+            self.assertEqual(first_req.tag, "agd_postep_opiekacz")
+            self.assertIn("Pozostało", first_req.progress_text)
+            self.assertIsNotNone(first_req.progress)
+            backend.play_sound.assert_not_called()
+
+            # Clear must work even when notifications are muted
+            state["notifications_muted"] = True
+            self.assertTrue(mgr.handle_notify(raw_clear))
+            backend.close_notification.assert_called_once_with("agd_postep_opiekacz")
+            count_after_clear = backend.show_notification.call_count
+            _time.sleep(0.10)
+            self.assertEqual(backend.show_notification.call_count, count_after_clear)
+        finally:
+            mgr.stop()
+
+    def test_linux_and_windows_live_notification_backends(self):
+        from unittest import mock
+        from desklink.backends.base import NotificationRequest
+        from desklink.backends.linux import notify as linux_notify
+        from desklink.backends.windows import notify as win_notify
+
+        # Linux: notify-send -p -r + int32:value + busctl CloseNotification
+        linux_notify._TAG_TO_ID.clear()
+        run_calls = []
+
+        def _fake_run(cmd, **kwargs):
+            run_calls.append(cmd)
+            m = mock.MagicMock()
+            m.returncode = 0
+            m.stdout = "42\n"
+            return m
+
+        with mock.patch("shutil.which", side_effect=lambda x: f"/usr/bin/{x}" if x in ("notify-send", "busctl") else None), \
+             mock.patch("subprocess.run", side_effect=_fake_run):
+            req1 = NotificationRequest(
+                title="Opiekacz", message="⏱ Pozostało 02:00", urgency="low",
+                tag="agd_test", chronometer=True, progress=0.25, is_update=False,
+            )
+            self.assertTrue(linux_notify.show_linux_notification(req1))
+            self.assertEqual(linux_notify._TAG_TO_ID.get("agd_test"), 42)
+            self.assertIn("-p", run_calls[-1])
+            self.assertIn("int32:value:25", run_calls[-1])
+
+            req2 = NotificationRequest(
+                title="Opiekacz", message="⏱ Pozostało 01:00", urgency="low",
+                tag="agd_test", chronometer=True, progress=0.5, is_update=True,
+            )
+            self.assertTrue(linux_notify.show_linux_notification(req2))
+            self.assertIn("-r", run_calls[-1])
+            self.assertIn("42", run_calls[-1])
+            self.assertIn("int32:value:50", run_calls[-1])
+
+            self.assertTrue(linux_notify.close_linux_notification("agd_test"))
+            self.assertIn("CloseNotification", run_calls[-1])
+            self.assertIn("42", run_calls[-1])
+            self.assertNotIn("agd_test", linux_notify._TAG_TO_ID)
+
+        # Windows: Toast XML with Tag/Group/NotificationData, silent Update, History.Remove
+        win_notify._WIN_SEQ.clear()
+        ps_init = win_notify._build_windows_toast_ps(NotificationRequest(
+            title="Opiekacz", message="Szacowany koniec ok. 13:55",
+            tag="agd_postep_opiekacz", chronometer=True, progress=0.35,
+            progress_text="Pozostało 03:10", is_update=False,
+        ))
+        self.assertIn("$toast.Tag = 'agd_postep_opiekacz'", ps_init)
+        self.assertIn("<progress value=\"{progressValue}\"", ps_init)
+        self.assertIn("$data.Values['progressValue'] = '0.35'", ps_init)
+        self.assertIn("$notifier.Show($toast)", ps_init)
+
+        ps_upd = win_notify._build_windows_toast_ps(NotificationRequest(
+            title="Opiekacz", message="Szacowany koniec ok. 13:55",
+            tag="agd_postep_opiekacz", chronometer=True, progress=0.70,
+            progress_text="Pozostało 01:20", is_update=True,
+        ))
+        self.assertIn("$notifier.Update($data, 'agd_postep_opiekacz', 'desklink')", ps_upd)
+        self.assertNotIn("$notifier.Show", ps_upd)
+
+        with mock.patch("subprocess.Popen") as popen_mock:
+            self.assertTrue(win_notify.close_windows_toast("agd_postep_opiekacz"))
+            popen_mock.assert_called_once()
+            cmd_str = " ".join(popen_mock.call_args.args[0])
+            self.assertIn("History.Remove('agd_postep_opiekacz', 'desklink', 'DeskLink')", cmd_str)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,8 +1,9 @@
-"""Linux desktop notifications (notify-send / D-Bus) and sound playback (pw-play/paplay/aplay)."""
+"""Linux desktop notifications (notify-send / D-Bus with live progress & close) and sound playback."""
 from __future__ import annotations
 
 import logging
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -15,6 +16,11 @@ from desklink.sound_gen import get_preset_wav
 
 log = logging.getLogger("desklink.linux.notify")
 
+_TAG_LOCK = threading.Lock()
+_TAG_TO_ID: dict[str, int] = {}
+
+_URGENCY_BYTE = {"low": "0", "normal": "1", "critical": "2"}
+
 
 def _user_env() -> dict[str, str]:
     env = os.environ.copy()
@@ -24,42 +30,109 @@ def _user_env() -> dict[str, str]:
     return env
 
 
+def _store_tag_id(tag: str, nid: int) -> None:
+    if tag and nid > 0:
+        with _TAG_LOCK:
+            _TAG_TO_ID[tag] = nid
+
+
+def _get_tag_id(tag: str) -> int:
+    if not tag:
+        return 0
+    with _TAG_LOCK:
+        return _TAG_TO_ID.get(tag, 0)
+
+
 def show_linux_notification(req: NotificationRequest) -> bool:
     env = _user_env()
     notify_send = shutil.which("notify-send")
     urg = req.urgency if req.urgency in ("low", "normal", "critical") else "normal"
+    timeout_ms = 0 if req.chronometer else int(req.duration * 1000)
+    replaces_id = _get_tag_id(req.tag)
+    needs_id_tracking = bool(req.tag or req.progress is not None)
+
     if notify_send:
         try:
-            subprocess.Popen(
-                [
-                    notify_send,
-                    "-a", "DeskLink",
-                    "-u", urg,
-                    "-t", str(int(req.duration * 1000)),
-                    req.title or "Home Assistant",
-                    req.message or "",
-                ],
-                env=env,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            return True
+            cmd = [
+                notify_send,
+                "-a", "DeskLink",
+                "-u", urg,
+                "-t", str(timeout_ms),
+            ]
+            if needs_id_tracking:
+                cmd.append("-p")
+                if replaces_id > 0:
+                    cmd.extend(["-r", str(replaces_id)])
+                if req.tag:
+                    cmd.extend(["-h", f"string:x-canonical-private-synchronous:{req.tag}"])
+                if req.progress is not None:
+                    pct = int(round(max(0.0, min(1.0, req.progress)) * 100))
+                    cmd.extend(["-h", f"int32:value:{pct}"])
+            cmd.extend([req.title or "Home Assistant", req.message or ""])
+
+            if needs_id_tracking:
+                res = subprocess.run(
+                    cmd,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                    check=False,
+                )
+                if res.returncode == 0:
+                    out = (res.stdout or "").strip()
+                    if out and req.tag:
+                        try:
+                            nid = int(out.splitlines()[-1].strip())
+                            _store_tag_id(req.tag, nid)
+                        except ValueError:
+                            pass
+                    return True
+                log.debug("notify-send -p failed (rc=%s), falling back to busctl", res.returncode)
+            else:
+                subprocess.Popen(
+                    cmd,
+                    env=env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                return True
         except Exception as ex:
             log.warning("notify-send error: %s", ex)
 
     busctl = shutil.which("busctl")
     if busctl:
         try:
+            hints: list[str] = ["urgency", "y", _URGENCY_BYTE.get(urg, "1")]
+            hint_count = 1
+            if req.tag:
+                hints.extend(["x-canonical-private-synchronous", "s", req.tag])
+                hint_count += 1
+            if req.progress is not None:
+                pct = int(round(max(0.0, min(1.0, req.progress)) * 100))
+                hints.extend(["value", "i", str(pct)])
+                hint_count += 1
+
+            cmd = [
+                busctl, "--user", "call",
+                "org.freedesktop.Notifications",
+                "/org/freedesktop/Notifications",
+                "org.freedesktop.Notifications",
+                "Notify", "susssasa{sv}i",
+                "DeskLink", str(replaces_id), "",
+                req.title or "Home Assistant", req.message or "",
+                "0", str(hint_count), *hints, str(timeout_ms),
+            ]
+            if needs_id_tracking:
+                res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=3, check=False)
+                if res.returncode == 0:
+                    m = re.search(r"\bu\s+(\d+)", res.stdout or "")
+                    if m and req.tag:
+                        _store_tag_id(req.tag, int(m.group(1)))
+                    return True
+                return False
             subprocess.Popen(
-                [
-                    busctl, "--user", "call",
-                    "org.freedesktop.Notifications",
-                    "/org/freedesktop/Notifications",
-                    "org.freedesktop.Notifications",
-                    "Notify", "susssasa{sv}i",
-                    "DeskLink", "0", "", req.title or "Home Assistant", req.message or "",
-                    "0", "0", str(int(req.duration * 1000)),
-                ],
+                cmd,
                 env=env,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -67,6 +140,60 @@ def show_linux_notification(req: NotificationRequest) -> bool:
             return True
         except Exception as ex:
             log.warning("D-Bus Notify error: %s", ex)
+    return False
+
+
+def close_linux_notification(tag: str) -> bool:
+    """Close an active desktop notification associated with `tag` via D-Bus CloseNotification."""
+    if not tag:
+        return False
+    with _TAG_LOCK:
+        nid = _TAG_TO_ID.pop(tag, None)
+    if not nid or nid <= 0:
+        return False
+
+    env = _user_env()
+    busctl = shutil.which("busctl")
+    if busctl:
+        try:
+            res = subprocess.run(
+                [
+                    busctl, "--user", "call",
+                    "org.freedesktop.Notifications",
+                    "/org/freedesktop/Notifications",
+                    "org.freedesktop.Notifications",
+                    "CloseNotification", "u", str(nid),
+                ],
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+                check=False,
+            )
+            return res.returncode == 0
+        except Exception as ex:
+            log.warning("D-Bus CloseNotification error: %s", ex)
+
+    gdbus = shutil.which("gdbus")
+    if gdbus:
+        try:
+            res = subprocess.run(
+                [
+                    gdbus, "call", "--session",
+                    "--dest", "org.freedesktop.Notifications",
+                    "--object-path", "/org/freedesktop/Notifications",
+                    "--method", "org.freedesktop.Notifications.CloseNotification",
+                    str(nid),
+                ],
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+                check=False,
+            )
+            return res.returncode == 0
+        except Exception as ex:
+            log.warning("gdbus CloseNotification error: %s", ex)
     return False
 
 
