@@ -24,7 +24,7 @@ _URGENCY_BYTE = {"low": "0", "normal": "1", "critical": "2"}
 
 def _user_env() -> dict[str, str]:
     env = os.environ.copy()
-    uid = os.getuid()
+    uid = os.getuid() if hasattr(os, "getuid") else 1000
     env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{uid}")
     env.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path=/run/user/{uid}/bus")
     return env
