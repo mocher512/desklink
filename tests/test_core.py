@@ -747,6 +747,36 @@ class TestRefactorRegressions(unittest.TestCase):
         tray_mod._hover_state["ts"] = time.monotonic()
         self.assertEqual(tray_mod.get_tray_hover_x(), -450)
 
+    def test_arylic_auto_usb_recovery_respects_active_streaming(self):
+        from unittest import mock
+        from desklink.arylic import ArylicBridge
+
+        cfg = default_config()
+        cfg["arylic_enabled"] = True
+        cfg["arylic_ip"] = "192.168.1.205"
+        state = AppState()
+        bridge = ArylicBridge(cfg, state, lambda: None)
+
+        # 1) Idle Wi-Fi (mode=0, status=stop) -> must switch to PCUSB
+        with mock.patch("desklink.arylic.ArylicClient.get_status", return_value={"mode": "0", "status": "stop"}), \
+             mock.patch("desklink.arylic.ArylicClient.switch_to_usb", return_value=True) as sw:
+            self.assertTrue(bridge.ensure_usb_dac_mode(force=True))
+            sw.assert_called_once()
+
+        # 2) Active Spotify Connect (mode=31, status=play) -> must NOT interrupt
+        bridge._last_usb_switch_ts = 0.0
+        with mock.patch("desklink.arylic.ArylicClient.get_status", return_value={"mode": "31", "status": "play"}), \
+             mock.patch("desklink.arylic.ArylicClient.switch_to_usb", return_value=True) as sw:
+            self.assertFalse(bridge.ensure_usb_dac_mode(force=True))
+            sw.assert_not_called()
+
+        # 3) Stuck in HCI while reporting mode=51 with force=True -> must re-trigger PCUSB
+        bridge._last_usb_switch_ts = 0.0
+        with mock.patch("desklink.arylic.ArylicClient.get_status", return_value={"mode": "51", "status": "play"}), \
+             mock.patch("desklink.arylic.ArylicClient.switch_to_usb", return_value=True) as sw:
+            self.assertTrue(bridge.ensure_usb_dac_mode(force=True))
+            sw.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

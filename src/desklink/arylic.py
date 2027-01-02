@@ -20,6 +20,7 @@ import urllib.request
 from pathlib import Path
 from typing import Callable, Optional
 
+from desklink.config import clean_subprocess_env
 from desklink.state import AppState
 
 log = logging.getLogger("desklink.arylic")
@@ -180,6 +181,46 @@ class ArylicBridge:
             log.error("PipeWire virtual sink setup failed: %s", ex)
             return (False, f"Błąd konfiguracji PipeWire: {ex}")
 
+    def ensure_usb_dac_mode(self, *, force: bool = False) -> bool:
+        """Switch Arylic back to PCUSB (mode 51) if idle or stuck in HCI mode; never interrupts Spotify/Wi-Fi playback."""
+        if not self.enabled:
+            return False
+        now = time.monotonic()
+        cooldown = 5.0 if force else 20.0
+        if (now - self._last_usb_switch_ts) < cooldown:
+            return False
+        st = self._client().get_status()
+        if not st:
+            return False
+        mode = str(st.get("mode", "")).strip()
+        play_st = str(st.get("status", "")).strip().lower()
+        # Never interrupt active Spotify Connect (31), AirPlay, Bluetooth or Wi-Fi streaming (10)
+        if play_st == "play" and mode not in ("", "0", "51"):
+            log.debug("Arylic busy playing in mode=%s — skipping PCUSB auto-switch", mode)
+            return False
+        if mode == "51" and not force:
+            return False
+        self._last_usb_switch_ts = now
+        ok = self._client().switch_to_usb()
+        if ok:
+            log.info("Arylic auto-switched to PCUSB mode (prev mode=%s, status=%s, force=%s)", mode, play_st, force)
+        return ok
+
+    def on_wake(self) -> None:
+        """Trigger immediate Arylic USB DAC recovery after system suspend/hibernation."""
+        if not self.enabled:
+            return
+        self._last_usb_switch_ts = 0.0
+
+        def _bg() -> None:
+            time.sleep(2.5)
+            if sys.platform != "win32":
+                self._ensure_linux_pw_links()
+            else:
+                self.ensure_usb_dac_mode(force=False)
+
+        threading.Thread(target=_bg, daemon=True, name="DeskLinkArylicWake").start()
+
     def _ensure_linux_pw_links(self) -> None:
         """Ensure monitor_FL/FR of virtual sink are linked directly to physical USB DAC at 0 dBFS."""
         if sys.platform == "win32":
@@ -188,24 +229,45 @@ class ArylicBridge:
         pw_link = shutil.which("pw-link")
         if not phys or not pw_link:
             return
+        env = clean_subprocess_env(c_locale=True)
         try:
-            chk = subprocess.run([pw_link, "-l"], capture_output=True, text=True, timeout=1.5, check=False)
+            chk = subprocess.run([pw_link, "-l"], capture_output=True, text=True, timeout=1.5, env=env, check=False)
             out = chk.stdout or ""
             need_fl = f"{phys}:playback_FL" not in out or f"{VIRTUAL_SINK_NAME}:monitor_FL" not in out
             need_fr = f"{phys}:playback_FR" not in out or f"{VIRTUAL_SINK_NAME}:monitor_FR" not in out
             if not need_fl and not need_fr:
                 return
+
+            # Check whether physical USB DAC sink actually exists in PipeWire right now
+            inp = subprocess.run([pw_link, "-i"], capture_output=True, text=True, timeout=1.5, env=env, check=False)
+            in_ports = inp.stdout or ""
+            if f"{phys}:playback_FL" not in in_ports:
+                if "usb" in phys.lower() or "arylic" in phys.lower():
+                    # Physical USB DAC vanished (e.g. after hibernation or HCI timeout) -> wake PCUSB via HTTP
+                    if (time.monotonic() - self._last_usb_switch_ts) >= 20.0:
+                        if self.ensure_usb_dac_mode(force=True):
+                            for _ in range(8):
+                                if self._stop.is_set():
+                                    return
+                                time.sleep(0.5)
+                                inp2 = subprocess.run([pw_link, "-i"], capture_output=True, text=True, timeout=1.5, env=env, check=False)
+                                if f"{phys}:playback_FL" in (inp2.stdout or ""):
+                                    in_ports = inp2.stdout or ""
+                                    break
+                if f"{phys}:playback_FL" not in in_ports:
+                    return
+
             pactl = shutil.which("pactl")
             if pactl:
-                subprocess.run([pactl, "set-sink-volume", phys, "100%"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5, check=False)
-                subprocess.run([pactl, "set-sink-mute", phys, "0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5, check=False)
+                subprocess.run([pactl, "set-sink-volume", phys, "100%"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5, env=env, check=False)
+                subprocess.run([pactl, "set-sink-mute", phys, "0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5, env=env, check=False)
             subprocess.run(
                 [pw_link, f"{VIRTUAL_SINK_NAME}:monitor_FL", f"{phys}:playback_FL"],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5, check=False,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5, env=env, check=False,
             )
             subprocess.run(
                 [pw_link, f"{VIRTUAL_SINK_NAME}:monitor_FR", f"{phys}:playback_FR"],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5, check=False,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5, env=env, check=False,
             )
         except Exception:
             pass

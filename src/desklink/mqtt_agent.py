@@ -601,6 +601,8 @@ class MqttAgent:
                     if self.cfg.get("audio_keepalive", True):
                         self.backend.stop_audio_keepalive()
                         self.backend.start_audio_keepalive()
+                    if self.arylic is not None and self.arylic.enabled:
+                        self.arylic.on_wake()
                     self.ambilight.on_display_power_change(True)
                     self.publish_raw(self.avail_topic, "online", qos=1, retain=True)
 
