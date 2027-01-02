@@ -4,7 +4,9 @@ from __future__ import annotations
 import ctypes
 from ctypes import wintypes as wt
 import logging
+import math
 import os
+import struct
 import threading
 from typing import Any
 
@@ -41,7 +43,7 @@ class WindowsAudio:
                 return
             try:
                 winmm = ctypes.windll.winmm
-                sr = 44100
+                sr = 48000
                 wfx = _WAVEFORMATEX(
                     wFormatTag=1, nChannels=2, nSamplesPerSec=sr,
                     nAvgBytesPerSec=sr * 4, nBlockAlign=4, wBitsPerSample=16, cbSize=0,
@@ -49,7 +51,13 @@ class WindowsAudio:
                 hwo = ctypes.c_void_p()
                 if winmm.waveOutOpen(ctypes.byref(hwo), 0xFFFFFFFF, ctypes.byref(wfx), 0, 0, 0) != 0:
                     return
-                raw = bytearray(sr * 4)
+                # Inaudible -69 dBFS 20 kHz tone defeats hardware DAC/amp zero-detect auto-mute
+                n_frames = sr // 4
+                raw = bytearray(n_frames * 4)
+                two_pi_f = 2.0 * math.pi * 20000.0 / sr
+                for i in range(n_frames):
+                    s = int(round(12.0 * math.sin(two_pi_f * i)))
+                    struct.pack_into("<hh", raw, i * 4, s, s)
                 buf = ctypes.create_string_buffer(bytes(raw), len(raw))
                 hdr = _WAVEHDR(
                     lpData=ctypes.cast(buf, ctypes.c_char_p),
@@ -66,7 +74,7 @@ class WindowsAudio:
                     winmm.waveOutClose(hwo)
                     return
                 self._ka_state.update({"hwo": hwo, "hdr": hdr, "buf": buf})
-                log.info("Audio keep-alive active (pure digital silence 44.1 kHz)")
+                log.info("Audio keep-alive active (inaudible -69 dBFS 20 kHz @ 48 kHz)")
             except Exception as ex:
                 log.warning("Audio keep-alive error: %s", ex)
 

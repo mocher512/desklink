@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import re
 import shutil
+import struct
 import subprocess
 import threading
 import time
@@ -29,7 +31,7 @@ class LinuxAudio:
         self._ka_proc: subprocess.Popen | None = None
 
     def start_keepalive(self) -> None:
-        """Stream pure digital silence (44.1 kHz, 16-bit stereo) via pacat to keep USB DACs (Arylic) awake."""
+        """Stream an inaudible -69 dBFS 20 kHz tone (48 kHz, 16-bit stereo) via pacat to defeat DAC/amp zero-detect auto-mute."""
         with self._ka_lock:
             if self._ka_thread is not None and self._ka_thread.is_alive():
                 return
@@ -39,9 +41,17 @@ class LinuxAudio:
             self._ka_stop.clear()
 
             def _worker() -> None:
-                # 0.25 s chunk of pure digital silence (44100 Hz * 2 ch * 2 bytes * 0.25 s = 44100 B);
-                # pacat's stdin pipe backpressure naturally paces writes at exact real-time with zero underruns.
-                chunk = bytes(44100)
+                # 0.25 s chunk @ 48 kHz stereo s16le (12000 frames = 48000 B);
+                # 20 kHz @ amplitude 12 LSB (~-69 dBFS) is completely inaudible & ultrasonic,
+                # yet defeats hardware zero-detect / auto-mute gates (e.g. Arylic BP1048B2 DSP).
+                sr = 48000
+                n_frames = sr // 4
+                buf = bytearray(n_frames * 4)
+                two_pi_f = 2.0 * math.pi * 20000.0 / sr
+                for i in range(n_frames):
+                    s = int(round(12.0 * math.sin(two_pi_f * i)))
+                    struct.pack_into("<hh", buf, i * 4, s, s)
+                chunk = bytes(buf)
                 while not self._ka_stop.is_set():
                     proc = None
                     try:
@@ -49,7 +59,7 @@ class LinuxAudio:
                             self._pacat,
                             "--playback",
                             "--format=s16le",
-                            "--rate=44100",
+                            "--rate=48000",
                             "--channels=2",
                             f"--client-name={KEEPALIVE_CLIENT_NAME}",
                             "--stream-name=KeepAlive",
@@ -64,7 +74,7 @@ class LinuxAudio:
                         )
                         with self._ka_lock:
                             self._ka_proc = proc
-                        log.info("Linux audio keep-alive active (pure digital silence 44.1 kHz via pacat)")
+                        log.info("Linux audio keep-alive active (inaudible -69 dBFS 20 kHz @ 48 kHz via pacat)")
                         while not self._ka_stop.is_set() and proc.poll() is None and proc.stdin is not None:
                             proc.stdin.write(chunk)
                             proc.stdin.flush()
