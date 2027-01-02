@@ -6,10 +6,12 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 from pathlib import Path
 from typing import Optional
 
 from desklink.backends.base import DdcMonitorCaps, MonitorInfo
+from desklink.config import clean_subprocess_env
 
 log = logging.getLogger("desklink.linux.display")
 
@@ -18,10 +20,8 @@ class LinuxDisplay:
     def __init__(self) -> None:
         self._busctl = shutil.which("busctl")
         self._ddcutil = shutil.which("ddcutil")
-        self._env = os.environ.copy()
-        uid = os.getuid()
-        self._env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{uid}")
-        self._env.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path=/run/user/{uid}/bus")
+        self._env = clean_subprocess_env()
+        self._ddc_lock = threading.Lock()
         self._kde_max: Optional[int] = None
         self._ddc_bus: dict[int, int] = {}
         self._mon_cache: list[MonitorInfo] = []
@@ -49,7 +49,7 @@ class LinuxDisplay:
     def list_monitors(self, force_refresh: bool = False) -> list[MonitorInfo]:
         import time as _time
         now = _time.monotonic()
-        if not force_refresh and self._mon_cache and (now - self._mon_cache_ts) < 30.0:
+        if not force_refresh and self._mon_cache and (now - self._mon_cache_ts) < 120.0:
             return list(self._mon_cache)
 
         mons: list[MonitorInfo] = []
@@ -70,10 +70,11 @@ class LinuxDisplay:
         # 3) External DDC/CI monitors via ddcutil
         if self._ddcutil:
             try:
-                res = subprocess.run(
-                    [self._ddcutil, "detect", "--brief"],
-                    capture_output=True, text=True, timeout=4, check=False,
-                )
+                with self._ddc_lock:
+                    res = subprocess.run(
+                        [self._ddcutil, "--syslog=never", "--disable-dynamic-sleep", "detect", "--brief"],
+                        capture_output=True, text=True, timeout=4, env=self._env, check=False,
+                    )
                 cur_disp = None
                 cur_bus = None
                 for line in res.stdout.splitlines():
@@ -117,10 +118,13 @@ class LinuxDisplay:
                 return None
         if mon.method == "ddcutil" and self._ddcutil:
             try:
-                res = subprocess.run(
-                    [self._ddcutil, "--display", str(mon.index), "getvcp", "10", "--brief"],
-                    capture_output=True, text=True, timeout=4, check=False,
-                )
+                bus = self._ddc_bus.get(mon.index)
+                target_args = ["--bus", str(bus)] if bus is not None else ["--display", str(mon.index)]
+                with self._ddc_lock:
+                    res = subprocess.run(
+                        [self._ddcutil, "--syslog=never", "--disable-dynamic-sleep", *target_args, "getvcp", "10", "--brief"],
+                        capture_output=True, text=True, timeout=4, env=self._env, check=False,
+                    )
                 # VCP 10 C 65 100
                 m = re.search(r"VCP\s+10\s+\w+\s+(\d+)\s+(\d+)", res.stdout)
                 if m:
@@ -136,7 +140,7 @@ class LinuxDisplay:
             mx = self._kde_max or self._kde_call_int("brightnessMax") or 10000
             raw = round(pct * mx / 100)
             try:
-                subprocess.run(
+                res = subprocess.run(
                     [
                         self._busctl, "--user", "call",
                         "org.kde.Solid.PowerManagement",
@@ -146,25 +150,43 @@ class LinuxDisplay:
                     ],
                     capture_output=True, timeout=2, env=self._env, check=False,
                 )
-                return True
+                return res.returncode == 0
             except Exception:
                 return False
         if mon.method.startswith("sysfs:"):
-            bl = Path("/sys/class/backlight") / mon.method.split(":", 1)[1]
+            bl_name = mon.method.split(":", 1)[1]
+            bl = Path("/sys/class/backlight") / bl_name
             try:
                 mx = int((bl / "max_brightness").read_text().strip())
-                (bl / "brightness").write_text(str(round(pct * mx / 100)), encoding="utf-8")
-                return True
+                raw = round(pct * mx / 100)
+                try:
+                    (bl / "brightness").write_text(str(raw), encoding="utf-8")
+                    return True
+                except PermissionError:
+                    if self._busctl:
+                        res = subprocess.run(
+                            [
+                                self._busctl, "call",
+                                "org.freedesktop.login1",
+                                "/org/freedesktop/login1/session/auto",
+                                "org.freedesktop.login1.Session",
+                                "SetBrightness", "ssu", "backlight", bl_name, str(raw),
+                            ],
+                            capture_output=True, timeout=2, env=self._env, check=False,
+                        )
+                        return res.returncode == 0
+                    return False
             except Exception:
                 return False
         if mon.method == "ddcutil" and self._ddcutil:
             try:
                 bus = self._ddc_bus.get(mon.index)
                 target_args = ["--bus", str(bus)] if bus is not None else ["--display", str(mon.index)]
-                res = subprocess.run(
-                    [self._ddcutil, *target_args, "--noverify", "--sleep-multiplier", ".1", "setvcp", "10", str(pct)],
-                    capture_output=True, timeout=4, check=False,
-                )
+                with self._ddc_lock:
+                    res = subprocess.run(
+                        [self._ddcutil, "--syslog=never", "--disable-dynamic-sleep", *target_args, "--noverify", "--sleep-multiplier", ".1", "setvcp", "10", str(pct)],
+                        capture_output=True, timeout=4, env=self._env, check=False,
+                    )
                 return res.returncode == 0
             except Exception:
                 return False
@@ -183,8 +205,10 @@ class LinuxDisplay:
 
             # 1) Parse full capabilities from `ddcutil --display N capabilities`
             try:
+                bus = self._ddc_bus.get(m.index)
+                target_args = ["--bus", str(bus)] if bus is not None else ["--display", str(m.index)]
                 cres = subprocess.run(
-                    [self._ddcutil, "--display", str(m.index), "capabilities"],
+                    [self._ddcutil, "--syslog=never", "--disable-dynamic-sleep", *target_args, "capabilities"],
                     capture_output=True, text=True, timeout=8, check=False,
                 )
                 caps_str = cres.stdout or ""
@@ -218,7 +242,7 @@ class LinuxDisplay:
             for code in probe_codes:
                 try:
                     res = subprocess.run(
-                        [self._ddcutil, "--display", str(m.index), "getvcp", f"{code:02x}", "--brief"],
+                        [self._ddcutil, "--syslog=never", "--disable-dynamic-sleep", *target_args, "getvcp", f"{code:02x}", "--brief"],
                         capture_output=True, text=True, timeout=3, check=False,
                     )
                     out = res.stdout or ""
@@ -243,9 +267,11 @@ class LinuxDisplay:
         if not self._ddcutil:
             return False
         try:
+            bus = self._ddc_bus.get(mon_index)
+            target_args = ["--bus", str(bus)] if bus is not None else ["--display", str(mon_index)]
             val_arg = f"0x{int(value):02x}" if code in (0x14, 0x15, 0x60, 0x8D, 0xD6, 0xDC) else str(int(value))
             res = subprocess.run(
-                [self._ddcutil, "--display", str(mon_index), "setvcp", f"{code:02x}", val_arg],
+                [self._ddcutil, "--syslog=never", "--disable-dynamic-sleep", *target_args, "setvcp", f"{code:02x}", val_arg],
                 capture_output=True, timeout=4, check=False,
             )
             return res.returncode == 0

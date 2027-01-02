@@ -233,9 +233,12 @@ class NotificationManager:
             wait_s = self._next_interval(remaining)
             if task.stop_event.wait(wait_s):
                 break
-            if not self.state.get("notifications_enabled", True) or self.state.get("notifications_muted", False):
-                continue
             now = time.time()
+            rem_after = max(0.0, task.when - now)
+            if not self.state.get("notifications_enabled", True) or self.state.get("notifications_muted", False):
+                if rem_after <= 0:
+                    break
+                continue
             upd_req, rem_after = self._build_live_request(task, now, is_update=True)
             try:
                 self.backend.show_notification(upd_req)

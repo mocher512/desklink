@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import argparse
 import logging
+from logging.handlers import RotatingFileHandler
 import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -26,13 +28,15 @@ from desklink.state import AppState
 
 
 def _setup_logging(log_path: Path) -> None:
+    handlers: list[logging.Handler] = [
+        RotatingFileHandler(log_path, maxBytes=5_000_000, backupCount=2, encoding="utf-8"),
+    ]
+    if sys.stdout is not None:
+        handlers.append(logging.StreamHandler(sys.stdout))
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-        handlers=[
-            logging.FileHandler(log_path, encoding="utf-8"),
-            logging.StreamHandler(sys.stdout),
-        ],
+        handlers=handlers,
     )
 
 
@@ -129,7 +133,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     mqtt_agent = MqttAgent(
         cfg, state, backend, brightness, ambilight, notifier, _refresh_ui,
-        tv_ctrl=tv_ctrl, voice=voice,
+        tv_ctrl=tv_ctrl, voice=voice, arylic=arylic,
     )
     mqtt_ref["mqtt"] = mqtt_agent
     remote_input = RemoteInputServer(backend)
@@ -179,7 +183,14 @@ def main(argv: list[str] | None = None) -> int:
     if state["auto_brightness"]:
         brightness.set_brightness_target("all", compute_circadian_brightness(), from_auto=True)
 
+    _shutdown_lock = threading.Lock()
+    _shutting_down = {"done": False}
+
     def _shutdown(restart: bool = False) -> None:
+        with _shutdown_lock:
+            if _shutting_down["done"]:
+                return
+            _shutting_down["done"] = True
         log.info("Shutting down DeskLink (restart=%s)...", restart)
         if not restart:
             ambilight.on_suspend()
@@ -194,6 +205,10 @@ def main(argv: list[str] | None = None) -> int:
         if tray_ref["tray"] is not None:
             tray_ref["tray"].stop()
         if restart:
+            if sys.platform != "win32" and os.environ.get("INVOCATION_ID"):
+                # Managed by systemd --user (Restart=always): exit cleanly so systemd restarts us
+                log.info("Running under systemd — exiting for clean systemd restart")
+                os._exit(0)
             try:
                 cmd = [sys.executable] if getattr(sys, "frozen", False) else [sys.executable, "-m", "desklink"]
                 if args.config:
@@ -205,8 +220,11 @@ def main(argv: list[str] | None = None) -> int:
                 log.error("Restart spawn failed: %s", ex)
         os._exit(0)
 
-    signal.signal(signal.SIGTERM, lambda *_: _shutdown(False))
-    signal.signal(signal.SIGINT, lambda *_: _shutdown(False))
+    def _signal_handler(_signum, _frame) -> None:
+        threading.Thread(target=_shutdown, args=(False,), daemon=True, name="DeskLinkSignalShutdown").start()
+
+    signal.signal(signal.SIGTERM, _signal_handler)
+    signal.signal(signal.SIGINT, _signal_handler)
 
     if args.headless:
         log.info("DeskLink v%s running in headless mode", __version__)

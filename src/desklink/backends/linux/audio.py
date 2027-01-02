@@ -6,20 +6,115 @@ import os
 import re
 import shutil
 import subprocess
+import threading
+import time
 
 from desklink.backends.base import AudioState
+from desklink.config import clean_subprocess_env
 
 log = logging.getLogger("desklink.linux.audio")
+
+KEEPALIVE_CLIENT_NAME = "DeskLinkKeepAlive"
 
 
 class LinuxAudio:
     def __init__(self) -> None:
         self._pactl = shutil.which("pactl")
+        self._pacat = shutil.which("pacat")
         self._busctl = shutil.which("busctl")
-        self._env = os.environ.copy()
-        uid = os.getuid()
-        self._env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{uid}")
-        self._env.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path=/run/user/{uid}/bus")
+        self._env = clean_subprocess_env(c_locale=True)
+        self._ka_lock = threading.Lock()
+        self._ka_stop = threading.Event()
+        self._ka_thread: threading.Thread | None = None
+        self._ka_proc: subprocess.Popen | None = None
+
+    def start_keepalive(self) -> None:
+        """Stream pure digital silence (44.1 kHz, 16-bit stereo) via pacat to keep USB DACs (Arylic) awake."""
+        with self._ka_lock:
+            if self._ka_thread is not None and self._ka_thread.is_alive():
+                return
+            if not self._pacat:
+                log.warning("Audio keep-alive unavailable: pacat not found")
+                return
+            self._ka_stop.clear()
+
+            def _worker() -> None:
+                # 0.25 s chunk of pure digital silence (44100 Hz * 2 ch * 2 bytes * 0.25 s = 44100 B);
+                # pacat's stdin pipe backpressure naturally paces writes at exact real-time with zero underruns.
+                chunk = bytes(44100)
+                while not self._ka_stop.is_set():
+                    proc = None
+                    try:
+                        cmd = [
+                            self._pacat,
+                            "--playback",
+                            "--format=s16le",
+                            "--rate=44100",
+                            "--channels=2",
+                            f"--client-name={KEEPALIVE_CLIENT_NAME}",
+                            "--stream-name=KeepAlive",
+                            "--latency-msec=250",
+                        ]
+                        proc = subprocess.Popen(
+                            cmd,
+                            stdin=subprocess.PIPE,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            env=self._env,
+                        )
+                        with self._ka_lock:
+                            self._ka_proc = proc
+                        log.info("Linux audio keep-alive active (pure digital silence 44.1 kHz via pacat)")
+                        while not self._ka_stop.is_set() and proc.poll() is None and proc.stdin is not None:
+                            proc.stdin.write(chunk)
+                            proc.stdin.flush()
+                    except (BrokenPipeError, OSError):
+                        pass
+                    except Exception as ex:
+                        log.debug("Linux audio keep-alive loop error: %s", ex)
+                    finally:
+                        if proc is not None:
+                            try:
+                                if proc.stdin:
+                                    proc.stdin.close()
+                            except Exception:
+                                pass
+                            try:
+                                proc.terminate()
+                                proc.wait(timeout=1.5)
+                            except Exception:
+                                try:
+                                    proc.kill()
+                                except Exception:
+                                    pass
+                        with self._ka_lock:
+                            if self._ka_proc is proc:
+                                self._ka_proc = None
+                    if not self._ka_stop.is_set():
+                        self._ka_stop.wait(3.0)
+
+            self._ka_thread = threading.Thread(target=_worker, daemon=True, name="DeskLinkAudioKeepAlive")
+            self._ka_thread.start()
+
+    def stop_keepalive(self) -> None:
+        self._ka_stop.set()
+        with self._ka_lock:
+            proc = self._ka_proc
+            self._ka_proc = None
+        if proc is not None:
+            try:
+                if proc.stdin:
+                    proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.5)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
 
     def get_state(self) -> AudioState:
         vol = None
@@ -38,15 +133,18 @@ class LinuxAudio:
                     [self._pactl, "get-sink-mute", "@DEFAULT_SINK@"],
                     capture_output=True, text=True, timeout=2, env=self._env, check=False,
                 )
-                if "yes" in rm.stdout.lower():
+                low_m = rm.stdout.lower()
+                if "yes" in low_m or "tak" in low_m:
                     muted = True
-                elif "no" in rm.stdout.lower():
+                elif "no" in low_m or "nie" in low_m:
                     muted = False
                 rs = subprocess.run(
                     [self._pactl, "list", "sink-inputs"],
                     capture_output=True, text=True, timeout=2, env=self._env, check=False,
                 )
                 for block in rs.stdout.split("Sink Input #")[1:]:
+                    if KEEPALIVE_CLIENT_NAME in block:
+                        continue
                     if "Corked: no" in block:
                         playing = True
                         break

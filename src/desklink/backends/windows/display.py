@@ -258,6 +258,8 @@ def start_display_power_monitor(
         try:
             import win32gui
 
+            WM_QUERYENDSESSION = 0x0011
+            WM_ENDSESSION = 0x0016
             WM_POWERBROADCAST = 0x0218
             PBT_POWERSETTINGCHANGE = 0x8013
             guid_console = _GUID(
@@ -266,10 +268,27 @@ def start_display_power_monitor(
                 0x47A0,
                 (ctypes.c_ubyte * 8)(0x8F, 0x24, 0xC2, 0x8D, 0x93, 0x6F, 0xDA, 0x47),
             )
+            suspend_called = {"ts": 0.0}
+
+            def _trigger_suspend() -> None:
+                now = time.monotonic()
+                if (now - suspend_called["ts"]) < 2.0:
+                    return
+                suspend_called["ts"] = now
+                try:
+                    on_suspend()
+                except Exception as ex:
+                    log.error("on_suspend callback error: %s", ex)
 
             def wnd_proc(hwnd, msg, wparam, lparam):
+                if msg == WM_QUERYENDSESSION:
+                    _trigger_suspend()
+                    return 1
+                if msg == WM_ENDSESSION and wparam:
+                    _trigger_suspend()
+                    return 0
                 if msg == WM_POWERBROADCAST and wparam == 0x0004:  # PBT_APMSUSPEND
-                    on_suspend()
+                    _trigger_suspend()
                     return 1
                 if msg == WM_POWERBROADCAST and wparam == PBT_POWERSETTINGCHANGE and lparam:
                     try:
@@ -291,15 +310,35 @@ def start_display_power_monitor(
             reg_fn = ctypes.windll.user32.RegisterPowerSettingNotification
             reg_fn.argtypes = [wt.HANDLE, ctypes.POINTER(_GUID), wt.DWORD]
             reg_fn.restype = wt.HANDLE
-            reg_fn(hwnd, ctypes.byref(guid_console), 0)
+            notify_handle = reg_fn(hwnd, ctypes.byref(guid_console), 0)
+
+            def _watch_stop() -> None:
+                stop_event.wait()
+                try:
+                    ctypes.windll.user32.PostMessageW(hwnd, 0x0012, 0, 0)  # WM_QUIT
+                except Exception:
+                    pass
+
+            threading.Thread(target=_watch_stop, daemon=True, name="DeskLinkDisplayMonStop").start()
 
             msg = wt.MSG()
             get_msg = ctypes.windll.user32.GetMessageW
-            while not stop_event.is_set():
-                if get_msg(ctypes.byref(msg), hwnd, 0, 0) <= 0:
-                    break
-                ctypes.windll.user32.TranslateMessage(ctypes.byref(msg))
-                ctypes.windll.user32.DispatchMessageW(ctypes.byref(msg))
+            try:
+                while not stop_event.is_set():
+                    if get_msg(ctypes.byref(msg), hwnd, 0, 0) <= 0:
+                        break
+                    ctypes.windll.user32.TranslateMessage(ctypes.byref(msg))
+                    ctypes.windll.user32.DispatchMessageW(ctypes.byref(msg))
+            finally:
+                if notify_handle:
+                    try:
+                        ctypes.windll.user32.UnregisterPowerSettingNotification(notify_handle)
+                    except Exception:
+                        pass
+                try:
+                    win32gui.DestroyWindow(hwnd)
+                except Exception:
+                    pass
         except Exception as ex:
             log.warning("Display power monitor stopped: %s", ex)
 
@@ -312,6 +351,7 @@ def start_fn_key_watcher(
 ) -> None:
     def _worker() -> None:
         last_wmi: Optional[int] = None
+        fail_streak = 0
         while not stop_event.is_set():
             stop_event.wait(0.4)
             if stop_event.is_set():
@@ -321,8 +361,13 @@ def start_fn_key_watcher(
 
                 v = sbc.get_brightness(display=0, method="wmi")
                 cur = int(v[0] if isinstance(v, list) else v)
+                fail_streak = 0
             except Exception:
                 last_wmi = None
+                fail_streak += 1
+                if fail_streak >= 5:
+                    log.info("No WMI laptop backlight detected — stopping Fn brightness watcher")
+                    return
                 continue
             if last_wmi is None:
                 last_wmi = cur

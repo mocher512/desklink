@@ -158,11 +158,18 @@ def _position_win32_popup(root: tk.Toplevel, pw: int, ph: int) -> None:
     w_left, w_top = 0, 0
     w_right, w_bottom = root.winfo_screenwidth(), root.winfo_screenheight() - 48
     if has_pt:
-        hmon = ctypes.windll.user32.MonitorFromPoint(pt, 2)
+        user32 = ctypes.windll.user32
+        user32.MonitorFromPoint.argtypes = [wt.POINT, wt.DWORD]
+        user32.MonitorFromPoint.restype = wt.HMONITOR
+        user32.GetMonitorInfoW.argtypes = [wt.HMONITOR, ctypes.POINTER(MONITORINFO)]
+        user32.GetMonitorInfoW.restype = wt.BOOL
+        hmon = user32.MonitorFromPoint(pt, 2)
         mi = MONITORINFO()
         mi.cbSize = ctypes.sizeof(MONITORINFO)
-        if hmon and ctypes.windll.user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+        if hmon and user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
             w_left, w_top, w_right, w_bottom = mi.rcWork.left, mi.rcWork.top, mi.rcWork.right, mi.rcWork.bottom
+    max_h = max(200, (w_bottom - w_top) - 20)
+    ph = min(ph, max_h)
     cx = hx if hx is not None else (pt.x if has_pt else (w_right - pw // 2))
     px = max(w_left + 10, min(w_right - pw - 10, cx - pw // 2))
     py = max(w_top + 10, min(w_bottom - ph - 10, w_bottom - ph - 10))
@@ -309,7 +316,7 @@ def show_popup(ui) -> None:
             active.append("ssd")
         nd, nu = st.get("net_down"), st.get("net_up")
         if (nd is not None or nu is not None) and (ui_s.get("net_down", False) or ui_s.get("net_up", False)):
-            chip_vars["net"].set(f"⬇{nd or 0:.1f} ⬆{nu or 0:.1f} MB/s")
+            chip_vars["net"].set(f"⬇{nd or 0:.1f} ⬆{nu or 0:.1f} Mbit/s")
             active.append("net")
         ws = st.get("wifi_speed")
         if ws is not None and ws > 0 and ui_s.get("wifi_speed", False):
@@ -760,8 +767,10 @@ def show_popup(ui) -> None:
         _position_win32_popup(root, pw, ph)
     else:
         mon_x, mon_y, mon_w, mon_h = _detect_linux_monitor_geometry(root)
+        max_h = max(200, mon_h - 66)
+        ph = min(ph, max_h)
         px = max(mon_x + 12, min(mon_x + mon_w - pw - 14, mon_x + mon_w - pw - 16))
-        py = max(mon_y + 12, min(mon_y + mon_h - ph - 54, mon_y + mon_h - ph - 54))
+        py = max(mon_y + 12, min(mon_y + mon_h - ph - 12, mon_y + mon_h - ph - 54))
         root.geometry(f"{pw}x{ph}+{px}+{py}")
 
     def _reposition_popup():
@@ -771,11 +780,28 @@ def show_popup(ui) -> None:
         npw = max(388, root.winfo_reqwidth())
         nph = root.winfo_reqheight()
         if sys.platform != "win32":
+            max_h = max(200, mon_h - 66)
+            nph = min(nph, max_h)
             npx = max(mon_x + 12, min(mon_x + mon_w - npw - 14, mon_x + mon_w - npw - 16))
-            npy = max(mon_y + 12, min(mon_y + mon_h - nph - 54, mon_y + mon_h - nph - 54))
+            npy = max(mon_y + 12, min(mon_y + mon_h - nph - 12, mon_y + mon_h - nph - 54))
             root.geometry(f"{npw}x{nph}+{npx}+{npy}")
         else:
-            root.geometry(f"{npw}x{nph}")
+            _position_win32_popup(root, npw, nph)
 
     _reposition_cb["fn"] = _reposition_popup
-    root.after(30, root.focus_force)
+
+    def _bring_to_front():
+        if ui._popup_root is not root:
+            return
+        if sys.platform == "win32":
+            try:
+                hwnd = ctypes.windll.user32.GetParent(root.winfo_id()) or root.winfo_id()
+                ctypes.windll.user32.SetForegroundWindow(hwnd)
+            except Exception:
+                pass
+        try:
+            root.focus_force()
+        except Exception:
+            pass
+
+    root.after(20, _bring_to_front)

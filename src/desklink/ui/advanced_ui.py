@@ -51,9 +51,21 @@ def show_advanced(ui, initial_target: Optional[str] = None) -> None:
     ui._advanced_root = win
     win.title(f"DeskLink — Opcje ekranów (DDC/CI i TV) — {ui.mqtt_agent.identity['hostname']}")
     win.configure(bg=APPLE_BG)
-    win.attributes("-topmost", True)
     win.resizable(True, True)
     apply_dark_titlebar(win)
+
+    style = ttk.Style(win)
+    try:
+        style.theme_use("clam")
+    except Exception:
+        pass
+    style.configure("DL.TNotebook", background=APPLE_BG, borderwidth=0, tabmargins=[2, 4, 2, 0])
+    style.configure("DL.TNotebook.Tab", background="#10131A", foreground="#A8B0BE", padding=[12, 6], borderwidth=0)
+    style.map(
+        "DL.TNotebook.Tab",
+        background=[("selected", APPLE_BLUE), ("active", APPLE_ELEV)],
+        foreground=[("selected", "#FFFFFF"), ("active", APPLE_TEXT)],
+    )
 
     hdr = tk.Frame(win, bg=APPLE_BG)
     hdr.pack(fill="x", padx=14, pady=(10, 4))
@@ -61,7 +73,7 @@ def show_advanced(ui, initial_target: Optional[str] = None) -> None:
     status_var = tk.StringVar(master=win, value="Odczytywanie monitorów DDC/CI...")
     tk.Label(win, textvariable=status_var, fg=APPLE_SUB, bg=APPLE_BG, font=(UI_FONT, 8)).pack(anchor="w", padx=14, pady=(0, 6))
 
-    nb = ttk.Notebook(win)
+    nb = ttk.Notebook(win, style="DL.TNotebook")
     nb.pack(fill="both", expand=True, padx=14, pady=(0, 12))
     vcp_timers: dict[tuple[int, int], str] = {}
 
@@ -167,6 +179,7 @@ def show_advanced(ui, initial_target: Optional[str] = None) -> None:
             tcard.pack(fill="x", padx=8, pady=8)
             tk.Label(tcard, text=f"PARAMETRY OBRAZU TV ({ui.cfg.get('tv_ip')})", fg=APPLE_CYAN, bg=APPLE_CARD, font=(UI_FONT_SEMI, 8)).pack(anchor="w", padx=12, pady=(8, 4))
 
+            tv_timers: dict[str, str] = {}
             for lbl_t, cur_v, accent, fn in [
                 ("Kontrast OLED", ui.state["tv_contrast"], APPLE_CYAN, ui.tv_ctrl.set_contrast),
                 ("Jasność", ui.state["tv_brightness"], APPLE_AMBER, ui.tv_ctrl.set_brightness),
@@ -181,9 +194,16 @@ def show_advanced(ui, initial_target: Optional[str] = None) -> None:
                 tk.Label(top, text=lbl_t, fg=APPLE_TEXT, bg=APPLE_CARD, font=(UI_FONT, 9)).pack(side="left")
                 tk.Label(top, textvariable=vv, fg=APPLE_CYAN, bg=APPLE_CARD, font=(UI_FONT_SEMI, 9)).pack(side="right")
 
-                def _tchg(iv, vvar=vv, f=fn):
+                def _tchg(iv, vvar=vv, f=fn, key=lbl_t):
                     vvar.set(f"{iv}%")
-                    threading.Thread(target=f, args=(iv,), daemon=True).start()
+                    if key in tv_timers:
+                        try:
+                            win.after_cancel(tv_timers[key])
+                        except Exception:
+                            pass
+                    tv_timers[key] = win.after(
+                        80, lambda v=iv, fn_call=f: threading.Thread(target=fn_call, args=(v,), daemon=True).start()
+                    )
 
                 ApplePillSlider(r, value=cur_v, accent=accent, bg=APPLE_CARD, height=20, on_change=_tchg).pack(fill="x", pady=(2, 4))
 
@@ -198,10 +218,12 @@ def show_advanced(ui, initial_target: Optional[str] = None) -> None:
 
     def _load():
         status_var.set("Odczytywanie monitorów DDC/CI...")
-        threading.Thread(
-            target=lambda: win.after(0, lambda m=ui.backend.ddc_probe_monitors(): _render(m)) if ui._advanced_root else None,
-            daemon=True,
-        ).start()
+
+        def _bg():
+            mons = ui.backend.ddc_probe_monitors()
+            ui.post(lambda m=mons: _render(m) if (ui._advanced_root is win and win.winfo_exists()) else None)
+
+        threading.Thread(target=_bg, daemon=True, name="DeskLinkDdcProbe").start()
 
     make_apple_btn(hdr, "↻ Odśwież", _load, bg=APPLE_CARD, font=(UI_FONT_SEMI, 8), padx=8, pady=4).pack(side="right")
 

@@ -93,6 +93,7 @@ class MqttAgent:
         on_ui_refresh: Callable[[], None],
         tv_ctrl=None,
         voice=None,
+        arylic=None,
     ) -> None:
         self.cfg = cfg
         self.state = state
@@ -103,6 +104,7 @@ class MqttAgent:
         self._on_ui_refresh = on_ui_refresh
         self.tv_ctrl = tv_ctrl
         self.voice = voice
+        self.arylic = arylic
         self.identity = resolve_identity(cfg)
         self.client: Optional[mqtt.Client] = None
         self._stop_event = threading.Event()
@@ -386,13 +388,19 @@ class MqttAgent:
     def _handle_command(self, cmd: str, payload: str) -> None:
         if cmd == "volume":
             pct = max(0, min(100, int(round(float(payload)))))
-            self.backend.set_volume(pct)
-            self.state["volume"] = pct
+            if self.arylic is not None and self.arylic.enabled:
+                self.arylic.set_volume(pct)
+            else:
+                self.backend.set_volume(pct)
+                self.state["volume"] = pct
             self.publish_state("volume", str(pct), True)
         elif cmd == "mute":
             val = payload.upper() == "ON"
-            self.backend.set_mute(val)
-            self.state["muted"] = val
+            if self.arylic is not None and self.arylic.enabled:
+                self.arylic.set_mute(val)
+            else:
+                self.backend.set_mute(val)
+                self.state["muted"] = val
             self.publish_state("mute", "ON" if val else "OFF", True)
         elif cmd == "auto_brightness":
             self.brightness.set_auto_brightness(payload.upper() == "ON")
@@ -593,7 +601,6 @@ class MqttAgent:
                     if self.cfg.get("audio_keepalive", True):
                         self.backend.stop_audio_keepalive()
                         self.backend.start_audio_keepalive()
-                    self.brightness.set_lg32_sync(True)
                     self.ambilight.on_display_power_change(True)
                     self.publish_raw(self.avail_topic, "online", qos=1, retain=True)
 
@@ -631,12 +638,17 @@ class MqttAgent:
 
                 # Audio
                 aud = self.backend.get_audio_state()
-                if aud.volume is not None:
-                    self.state["volume"] = aud.volume
-                    self.smart.publish_if_needed("volume", aud.volume, delta=1, max_age=60.0, now=now)
-                if aud.muted is not None:
-                    self.state["muted"] = aud.muted
-                    self.smart.publish_if_needed("mute", "ON" if aud.muted else "OFF", max_age=60.0, now=now)
+                if self.arylic is not None and self.arylic.enabled:
+                    # ArylicBridge owns state["volume"] & state["muted"] — avoid fighting OS mixer
+                    self.smart.publish_if_needed("volume", self.state["volume"], delta=1, max_age=60.0, now=now)
+                    self.smart.publish_if_needed("mute", "ON" if self.state["muted"] else "OFF", max_age=60.0, now=now)
+                else:
+                    if aud.volume is not None:
+                        self.state["volume"] = aud.volume
+                        self.smart.publish_if_needed("volume", aud.volume, delta=1, max_age=60.0, now=now)
+                    if aud.muted is not None:
+                        self.state["muted"] = aud.muted
+                        self.smart.publish_if_needed("mute", "ON" if aud.muted else "OFF", max_age=60.0, now=now)
                 self.state["playing"] = aud.playing
                 self.smart.publish_if_needed("audio_playing", "ON" if aud.playing else "OFF", max_age=60.0, now=now)
 
@@ -652,8 +664,8 @@ class MqttAgent:
                 pub_sensor("ram", ram)
                 pub_sensor("gpu", gpu)
 
-                # Brightness poll every 15s
-                if (now - last_bri_poll) >= 15.0:
+                # Brightness poll every 45s (avoids hammering DDC/CI I2C bus)
+                if (now - last_bri_poll) >= 45.0:
                     last_bri_poll = now
                     a, l, e, mcnt = self.brightness.read_brightness()
                     if a is not None:

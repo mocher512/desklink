@@ -156,23 +156,20 @@ class LhmBridge:
         with self._lock:
             if self._computer is None:
                 return out
-            vram_used: Optional[float] = None
-            vram_total: Optional[float] = None
             try:
                 for hw in self._computer.Hardware:
                     hw.Update()
                     hw_type = str(hw.HardwareType).lower()
-                    self._collect_hardware(hw, hw_type, out, vram_box := [vram_used, vram_total])
-                    vram_used, vram_total = vram_box[0], vram_box[1]
+                    vram_box: list[Optional[float]] = [None, None]
+                    self._collect_hardware(hw, hw_type, out, vram_box)
                     for sub in hw.SubHardware:
                         sub.Update()
                         self._collect_hardware(sub, hw_type, out, vram_box)
-                        vram_used, vram_total = vram_box[0], vram_box[1]
+                    if out["gpu_vram"] is None and vram_box[0] is not None and vram_box[1] and vram_box[1] > 0:
+                        out["gpu_vram"] = round(min(100.0, (vram_box[0] / vram_box[1]) * 100.0), 1)
             except Exception as ex:
                 log.debug("LHM read error: %s", ex)
 
-            if out["gpu_vram"] is None and vram_used is not None and vram_total and vram_total > 0:
-                out["gpu_vram"] = round(min(100.0, (vram_used / vram_total) * 100.0), 1)
             return out
 
     def _collect_hardware(self, hw: Any, hw_type: str, out: dict[str, Any], vram_box: list[Optional[float]]) -> None:

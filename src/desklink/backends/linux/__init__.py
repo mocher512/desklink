@@ -36,7 +36,7 @@ from desklink.backends.linux.telemetry import (
     read_hwmon,
     read_nvidia_smi,
 )
-from desklink.config import get_app_dir
+from desklink.config import clean_subprocess_env, get_app_dir
 from desklink.sensors import SENSOR_CATALOG, get_required_hw_groups
 
 log = logging.getLogger("desklink.linux")
@@ -59,14 +59,21 @@ class LinuxBackend(PlatformBackend):
 
     def ensure_single_instance(self) -> bool:
         lock_path = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "desklink.lock"
+        raw_fd = None
         try:
-            fd = open(lock_path, "w", encoding="utf-8")
-            fcntl.flock(fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            fd.write(str(os.getpid()))
-            fd.flush()
-            self._lock_fd = fd
+            raw_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+            fcntl.flock(raw_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            os.ftruncate(raw_fd, 0)
+            os.write(raw_fd, str(os.getpid()).encode("ascii"))
+            self._lock_fd = os.fdopen(raw_fd, "r+", encoding="utf-8")
+            raw_fd = None
             return True
         except Exception:
+            if raw_fd is not None:
+                try:
+                    os.close(raw_fd)
+                except Exception:
+                    pass
             return False
 
     def release_single_instance(self) -> None:
@@ -201,10 +208,16 @@ class LinuxBackend(PlatformBackend):
         return results
 
     def get_active_window(self) -> str:
+        # On Wayland, xdotool fails or only sees XWayland windows — avoid spawning it every second
+        if os.environ.get("WAYLAND_DISPLAY"):
+            return "Pulpit"
         xdotool = shutil.which("xdotool")
         if xdotool and os.environ.get("DISPLAY"):
             try:
-                r = subprocess.run([xdotool, "getactivewindow", "getwindowname"], capture_output=True, text=True, timeout=1, check=False)
+                r = subprocess.run(
+                    [xdotool, "getactivewindow", "getwindowname"],
+                    capture_output=True, text=True, timeout=1, env=clean_subprocess_env(), check=False,
+                )
                 if r.returncode == 0 and r.stdout.strip():
                     return r.stdout.strip()[:250]
             except Exception:
@@ -223,6 +236,12 @@ class LinuxBackend(PlatformBackend):
 
     def send_media_key(self, action: str) -> None:
         self._input.send_media_key(action)
+
+    def start_audio_keepalive(self) -> None:
+        self._audio.start_keepalive()
+
+    def stop_audio_keepalive(self) -> None:
+        self._audio.stop_keepalive()
 
     # --- Display ---
     def list_monitors(self) -> list[MonitorInfo]:
@@ -372,23 +391,34 @@ class LinuxBackend(PlatformBackend):
             if self._inhibit_proc is not None and self._inhibit_proc.poll() is None:
                 try:
                     self._inhibit_proc.terminate()
+                    self._inhibit_proc.wait(timeout=1.5)
                 except Exception:
-                    pass
+                    try:
+                        self._inhibit_proc.kill()
+                        self._inhibit_proc.wait(timeout=1.0)
+                    except Exception:
+                        pass
             self._inhibit_proc = None
+
+    def _spawn_reaped(self, cmd: list[str]) -> None:
+        try:
+            p = subprocess.Popen(cmd, env=clean_subprocess_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            threading.Thread(target=p.wait, daemon=True, name="DeskLinkReap").start()
+        except Exception as ex:
+            log.debug("Command failed (%s): %s", cmd[0], ex)
 
     def screen_off(self) -> None:
         if shutil.which("kscreen-doctor"):
-            subprocess.Popen(["kscreen-doctor", "--dpms", "off"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self._spawn_reaped(["kscreen-doctor", "--dpms", "off"])
         elif shutil.which("xset") and os.environ.get("DISPLAY"):
-            subprocess.Popen(["xset", "dpms", "force", "off"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self._spawn_reaped(["xset", "dpms", "force", "off"])
 
     def lock_screen(self) -> None:
         if shutil.which("loginctl"):
-            subprocess.Popen(["loginctl", "lock-session"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self._spawn_reaped(["loginctl", "lock-session"])
 
     def suspend(self, hibernate: bool = False) -> None:
-        cmd = ["systemctl", "hibernate" if hibernate else "suspend"]
-        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self._spawn_reaped(["systemctl", "hibernate" if hibernate else "suspend"])
 
     def can_hibernate(self) -> bool:
         busctl = shutil.which("busctl")
@@ -396,7 +426,7 @@ class LinuxBackend(PlatformBackend):
             try:
                 r = subprocess.run(
                     [busctl, "call", "org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "CanHibernate"],
-                    capture_output=True, text=True, timeout=2, check=False,
+                    capture_output=True, text=True, timeout=2, env=clean_subprocess_env(), check=False,
                 )
                 if '"yes"' in r.stdout.lower():
                     return True
@@ -407,10 +437,10 @@ class LinuxBackend(PlatformBackend):
         return False
 
     def restart_os(self) -> None:
-        subprocess.Popen(["systemctl", "reboot"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self._spawn_reaped(["systemctl", "reboot"])
 
     def shutdown_os(self) -> None:
-        subprocess.Popen(["systemctl", "poweroff"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self._spawn_reaped(["systemctl", "poweroff"])
 
     def _systemd_unit_path(self) -> Path:
         return Path.home() / ".config" / "systemd" / "user" / "desklink.service"
@@ -420,6 +450,7 @@ class LinuxBackend(PlatformBackend):
 
     def set_autostart_enabled(self, enabled: bool) -> bool:
         unit = self._systemd_unit_path()
+        env = clean_subprocess_env()
         try:
             if enabled:
                 unit.parent.mkdir(parents=True, exist_ok=True)
@@ -427,15 +458,15 @@ class LinuxBackend(PlatformBackend):
                 exe = app_dir / "desklink"
                 exec_start = str(exe) if exe.is_file() else f"{shutil.which('python3') or 'python3'} -m desklink"
                 unit.write_text(
-                    "[Unit]\nDescription=DeskLink Home Assistant Agent\nAfter=graphical-session.target\n\n"
-                    f"[Service]\nType=simple\nWorkingDirectory={app_dir}\nExecStart={exec_start}\nRestart=always\nRestartSec=5\n\n"
-                    "[Install]\nWantedBy=default.target\n",
+                    "[Unit]\nDescription=DeskLink Home Assistant Agent\nPartOf=graphical-session.target\nAfter=graphical-session.target\n\n"
+                    f"[Service]\nType=simple\nWorkingDirectory={app_dir}\nExecStart={exec_start}\nRestart=always\nRestartSec=2\n\n"
+                    "[Install]\nWantedBy=graphical-session.target\n",
                     encoding="utf-8",
                 )
-                subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
-                subprocess.run(["systemctl", "--user", "enable", "desklink.service"], check=False)
+                subprocess.run(["systemctl", "--user", "daemon-reload"], env=env, check=False)
+                subprocess.run(["systemctl", "--user", "enable", "desklink.service"], env=env, check=False)
             else:
-                subprocess.run(["systemctl", "--user", "disable", "desklink.service"], check=False)
+                subprocess.run(["systemctl", "--user", "disable", "desklink.service"], env=env, check=False)
                 if unit.exists():
                     unit.unlink()
             return True
@@ -452,3 +483,123 @@ class LinuxBackend(PlatformBackend):
 
     def play_sound(self, sound: str) -> bool:
         return play_linux_sound(sound)
+
+    # --- Background DPMS & Sleep Monitors ---
+    def start_background_monitors(
+        self,
+        on_display_power: Callable[[bool], None],
+        on_suspend: Callable[[], None],
+        on_fn_brightness: Callable[[int, int], None],
+    ) -> None:
+        self._bg_stop = threading.Event()
+
+        def _dpms_loop() -> None:
+            import glob as _glob
+            last_on: Optional[bool] = None
+            while not self._bg_stop.is_set():
+                try:
+                    any_on = False
+                    found_any = False
+                    for st_path in _glob.glob("/sys/class/drm/card*-*/status"):
+                        try:
+                            if Path(st_path).read_text(encoding="utf-8").strip() != "connected":
+                                continue
+                            dpms_path = Path(st_path).parent / "dpms"
+                            if dpms_path.exists():
+                                found_any = True
+                                if dpms_path.read_text(encoding="utf-8").strip() == "On":
+                                    any_on = True
+                                    break
+                        except OSError:
+                            pass
+                    if found_any and any_on != last_on:
+                        if last_on is not None:
+                            log.info("Linux DPMS display state changed -> %s", "ON" if any_on else "OFF")
+                            try:
+                                on_display_power(any_on)
+                            except Exception:
+                                pass
+                        last_on = any_on
+                except Exception:
+                    pass
+                self._bg_stop.wait(2.0)
+
+        def _sleep_loop() -> None:
+            gdbus = shutil.which("gdbus")
+            if not gdbus:
+                return
+            env = clean_subprocess_env()
+            while not self._bg_stop.is_set():
+                proc = None
+                try:
+                    proc = subprocess.Popen(
+                        [
+                            gdbus, "monitor", "--system",
+                            "--dest", "org.freedesktop.login1",
+                            "--object-path", "/org/freedesktop/login1",
+                        ],
+                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=env,
+                    )
+                    if proc.stdout:
+                        for line in proc.stdout:
+                            if self._bg_stop.is_set():
+                                break
+                            low = line.lower()
+                            if ("prepareforsleep" in low or "prepareforshutdown" in low) and "(true,)" in low:
+                                log.info("Linux %s detected", line.strip()[:80])
+                                try:
+                                    on_suspend()
+                                except Exception:
+                                    pass
+                except Exception:
+                    pass
+                finally:
+                    if proc is not None:
+                        try:
+                            proc.terminate()
+                            proc.wait(timeout=1.5)
+                        except Exception:
+                            try:
+                                proc.kill()
+                                proc.wait(timeout=1.0)
+                            except Exception:
+                                pass
+                self._bg_stop.wait(5.0)
+
+        def _fn_backlight_loop() -> None:
+            bl_root = Path("/sys/class/backlight")
+            if not bl_root.exists():
+                return
+            devs = sorted(bl_root.iterdir())
+            if not devs:
+                return
+            dev = devs[0]
+            cur_f = dev / "actual_brightness"
+            if not cur_f.exists():
+                cur_f = dev / "brightness"
+            max_f = dev / "max_brightness"
+            if not cur_f.exists() or not max_f.exists():
+                return
+            last_pct: Optional[int] = None
+            while not self._bg_stop.is_set():
+                try:
+                    mx = max(1, int(max_f.read_text(encoding="utf-8").strip()))
+                    val = int(cur_f.read_text(encoding="utf-8").strip())
+                    pct = max(0, min(100, round(val * 100.0 / mx)))
+                    if last_pct is None:
+                        last_pct = pct
+                    elif pct != last_pct:
+                        time.sleep(0.12)
+                        val2 = int(cur_f.read_text(encoding="utf-8").strip())
+                        pct2 = max(0, min(100, round(val2 * 100.0 / mx)))
+                        delta = pct2 - last_pct
+                        last_pct = pct2
+                        if delta != 0:
+                            on_fn_brightness(pct2, delta)
+                except Exception:
+                    pass
+                self._bg_stop.wait(0.4)
+
+        threading.Thread(target=_dpms_loop, daemon=True, name="LinuxDpmsMonitor").start()
+        threading.Thread(target=_sleep_loop, daemon=True, name="LinuxSleepMonitor").start()
+        threading.Thread(target=_fn_backlight_loop, daemon=True, name="LinuxFnBacklightMonitor").start()

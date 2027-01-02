@@ -15,17 +15,61 @@ from desklink.sound_gen import get_preset_wav
 log = logging.getLogger("desklink.win.notify")
 
 _WIN_TAG_LOCK = threading.Lock()
+_WIN_PROC_LOCK = threading.Lock()
+_WIN_LAST_PROC: subprocess.Popen | None = None
+_WIN_AUMID_REGISTERED = False
 _WIN_SEQ: dict[str, int] = {}
 _WIN_GROUP = "desklink"
 _WIN_APP_ID = "DeskLink"
 
 
+def _ensure_aumid_registered() -> None:
+    """Ensure HKCU\\Software\\Classes\\AppUserModelId\\DeskLink exists so Win10/11 displays Toasts."""
+    global _WIN_AUMID_REGISTERED
+    if _WIN_AUMID_REGISTERED:
+        return
+    _WIN_AUMID_REGISTERED = True
+    try:
+        import winreg
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, rf"Software\Classes\AppUserModelId\{_WIN_APP_ID}") as k:
+            winreg.SetValueEx(k, "DisplayName", 0, winreg.REG_SZ, "DeskLink")
+    except Exception:
+        pass
+
+
+def _run_toast_ps(ps: str) -> None:
+    """Spawn PowerShell toast command serialized against the previous toast process to avoid Show/Remove races."""
+    global _WIN_LAST_PROC
+    _ensure_aumid_registered()
+    with _WIN_PROC_LOCK:
+        prev = _WIN_LAST_PROC
+        if prev is not None and prev.poll() is None:
+            try:
+                prev.wait(timeout=3.0)
+            except Exception:
+                pass
+        _WIN_LAST_PROC = subprocess.Popen(
+            ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps],
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+
 def _ps_escape(text: str) -> str:
-    return (text or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("'", "''")
+    return (
+        (text or "")
+        .replace("\r", " ")
+        .replace("\n", " ")
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("'", "''")
+    )
 
 
 def _ps_str_escape(text: str) -> str:
-    return (text or "").replace("'", "''")
+    return (text or "").replace("\r", " ").replace("\n", " ").replace("'", "''")
 
 
 def _win_tag(tag: str) -> str:
@@ -104,12 +148,7 @@ def show_windows_toast(req: NotificationRequest) -> bool:
     """Show or update native Windows 10/11 Toast notification using WinRT via hidden PowerShell."""
     ps = _build_windows_toast_ps(req)
     try:
-        subprocess.Popen(
-            ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps],
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+        _run_toast_ps(ps)
         return True
     except Exception as ex:
         log.warning("Windows toast error: %s", ex)
@@ -128,12 +167,7 @@ def close_windows_toast(tag: str) -> bool:
         f"[Windows.UI.Notifications.ToastNotificationManager]::History.Remove('{wtag}', '{_WIN_GROUP}', '{_WIN_APP_ID}')"
     )
     try:
-        subprocess.Popen(
-            ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps],
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+        _run_toast_ps(ps)
         return True
     except Exception as ex:
         log.warning("Windows toast close error: %s", ex)
@@ -188,10 +222,11 @@ def play_windows_sound(sound: str) -> bool:
                         winsound.PlaySound(str(path_to_play), winsound.SND_FILENAME)
                     else:
                         # MP3 / WMA via Windows Media Player COM / MCI
+                        safe_path = _ps_str_escape(str(path_to_play))
                         ps_play = (
                             f"Add-Type -AssemblyName presentationCore; "
                             f"$p = New-Object System.Windows.Media.MediaPlayer; "
-                            f"$p.Open([uri]'{str(path_to_play)}'); $p.Play(); Start-Sleep -Seconds 6"
+                            f"$p.Open([uri]'{safe_path}'); $p.Play(); Start-Sleep -Seconds 6"
                         )
                         subprocess.run(
                             ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_play],

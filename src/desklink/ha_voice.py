@@ -115,49 +115,154 @@ def list_audio_devices(is_input: bool = False) -> list[AudioDevice]:
     return devices
 
 
+def _play_win_wav_on_device(wav_path: Path, dev_num: int) -> bool:
+    """Play a PCM WAV file on a specific Windows WinMM output device index."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        import wave
+
+        with wave.open(str(wav_path), "rb") as wf:
+            n_ch = wf.getnchannels()
+            samp_w = wf.getsampwidth()
+            rate = wf.getframerate()
+            pcm = wf.readframes(wf.getnframes())
+        if not pcm:
+            return True
+
+        class WAVEFORMATEX(ctypes.Structure):
+            _fields_ = [
+                ("wFormatTag", wintypes.WORD),
+                ("nChannels", wintypes.WORD),
+                ("nSamplesPerSec", wintypes.DWORD),
+                ("nAvgBytesPerSec", wintypes.DWORD),
+                ("nBlockAlign", wintypes.WORD),
+                ("wBitsPerSample", wintypes.WORD),
+                ("cbSize", wintypes.WORD),
+            ]
+
+        class WAVEHDR(ctypes.Structure):
+            _fields_ = [
+                ("lpData", ctypes.c_char_p),
+                ("dwBufferLength", wintypes.DWORD),
+                ("dwBytesRecorded", wintypes.DWORD),
+                ("dwUser", ctypes.c_void_p),
+                ("dwFlags", wintypes.DWORD),
+                ("dwLoops", wintypes.DWORD),
+                ("lpNext", ctypes.c_void_p),
+                ("reserved", ctypes.c_void_p),
+            ]
+
+        winmm = ctypes.windll.winmm
+        hwo = wintypes.HANDLE()
+        block_align = n_ch * samp_w
+        wfx = WAVEFORMATEX(1, n_ch, rate, rate * block_align, block_align, samp_w * 8, 0)
+        if winmm.waveOutOpen(ctypes.byref(hwo), dev_num, ctypes.byref(wfx), 0, 0, 0) != 0:
+            return False
+        try:
+            buf = ctypes.create_string_buffer(pcm)
+            hdr = WAVEHDR()
+            hdr.lpData = ctypes.cast(buf, ctypes.c_char_p)
+            hdr.dwBufferLength = len(pcm)
+            winmm.waveOutPrepareHeader(hwo, ctypes.byref(hdr), ctypes.sizeof(hdr))
+            winmm.waveOutWrite(hwo, ctypes.byref(hdr), ctypes.sizeof(hdr))
+            dur = len(pcm) / max(1, rate * block_align)
+            deadline = time.monotonic() + dur + 2.0
+            while not (hdr.dwFlags & 0x00000001) and time.monotonic() < deadline:
+                time.sleep(0.015)
+            winmm.waveOutReset(hwo)
+            winmm.waveOutUnprepareHeader(hwo, ctypes.byref(hdr), ctypes.sizeof(hdr))
+            return True
+        finally:
+            winmm.waveOutClose(hwo)
+    except Exception as ex:
+        log.debug("_play_win_wav_on_device fallback: %s", ex)
+        return False
+
+
 def play_wav_on_device(wav_path: Path, output_device_id: str = "") -> bool:
     """Play a WAV/MP3/OGG file on the selected output device (or system default)."""
     if not wav_path.is_file():
         return False
     try:
         if sys.platform != "win32":
+            from desklink.config import clean_subprocess_env
+            env = clean_subprocess_env()
+            # Prefer ffmpeg -> paplay pipe on Linux: handles MP3/WAV/OGG/FLAC uniformly,
+            # adds 450ms trailing silence, and paplay properly drains PipeWire/ALSA buffers
+            # (unlike ffplay -autoexit which cuts off the last 300-700ms).
+            if shutil.which("ffmpeg") and shutil.which("paplay"):
+                pa_cmd = ["paplay"]
+                if output_device_id:
+                    pa_cmd.extend(["--device", output_device_id])
+                ff_cmd = [
+                    "ffmpeg", "-nostdin", "-loglevel", "error",
+                    "-i", str(wav_path),
+                    "-af", "apad=pad_dur=0.45",
+                    "-f", "wav", "pipe:1",
+                ]
+                ff_proc = subprocess.Popen(ff_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
+                pa_proc = subprocess.Popen(pa_cmd, stdin=ff_proc.stdout, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+                if ff_proc.stdout:
+                    ff_proc.stdout.close()
+                try:
+                    pa_proc.wait(timeout=120)
+                    ff_proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pa_proc.kill()
+                    ff_proc.kill()
+                    pa_proc.wait(timeout=2)
+                    ff_proc.wait(timeout=2)
+                return pa_proc.returncode == 0
             if shutil.which("paplay") and wav_path.suffix.lower() in (".wav", ".ogg", ".flac"):
                 cmd = ["paplay"]
                 if output_device_id:
                     cmd.extend(["--device", output_device_id])
                 cmd.append(str(wav_path))
-                subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, check=False)
-                return True
+                r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120, env=env, check=False)
+                return r.returncode == 0
+            if shutil.which("mpv"):
+                cmd = ["mpv", "--no-video", "--really-quiet"]
+                if output_device_id:
+                    cmd.append(f"--audio-device=pulse/{output_device_id}")
+                cmd.append(str(wav_path))
+                r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120, env=env, check=False)
+                if r.returncode == 0:
+                    return True
             if shutil.which("ffplay"):
-                env = os.environ.copy()
                 if output_device_id:
                     env["PULSE_SINK"] = output_device_id
-                subprocess.run(
+                r = subprocess.run(
                     ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", str(wav_path)],
-                    env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, check=False,
+                    env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120, check=False,
                 )
-                return True
+                return r.returncode == 0
             if shutil.which("pw-play"):
                 cmd = ["pw-play"]
                 if output_device_id:
                     cmd.extend(["--target", output_device_id])
                 cmd.append(str(wav_path))
-                subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, check=False)
-                return True
+                r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120, env=env, check=False)
+                return r.returncode == 0
         else:
             if wav_path.suffix.lower() == ".wav":
+                if output_device_id and str(output_device_id).isdigit():
+                    if _play_win_wav_on_device(wav_path, int(output_device_id)):
+                        return True
                 import winsound
                 winsound.PlaySound(str(wav_path), winsound.SND_FILENAME)
                 return True
-            # Native Windows WinMM MCI playback for MP3 / OGG / M4A (zero extra dependencies!)
+            # Native Windows WinMM MCI playback for MP3 / M4A (zero extra dependencies!)
             import ctypes
             winmm = ctypes.windll.winmm
             alias = f"dl_tts_{os.getpid()}_{int(time.monotonic() * 1000) % 100000}"
             pstr = str(wav_path).replace('"', "")
-            winmm.mciSendStringW(f'open "{pstr}" type mpegvideo alias {alias}', None, 0, None)
-            winmm.mciSendStringW(f"play {alias} wait", None, 0, None)
-            winmm.mciSendStringW(f"close {alias}", None, 0, None)
-            return True
+            rc = winmm.mciSendStringW(f'open "{pstr}" type mpegvideo alias {alias}', None, 0, None)
+            if rc == 0:
+                winmm.mciSendStringW(f"play {alias} wait", None, 0, None)
+                winmm.mciSendStringW(f"close {alias}", None, 0, None)
+                return True
+            return False
     except Exception as ex:
         log.warning("play_wav_on_device error: %s", ex)
     return False
@@ -199,7 +304,7 @@ def play_audio_url(url: str, output_device_id: str = "", ha_url: str = "", ha_to
     tmp_path = None
     try:
         req = urllib.request.Request(full_url, headers=headers)
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with urllib.request.urlopen(req, timeout=30) as resp:
             ctype = resp.headers.get("Content-Type", "")
             data = resp.read(15 * 1024 * 1024)
         ext = _detect_audio_ext(full_url, ctype, data)
@@ -260,29 +365,57 @@ class _WinMicRecorder:
         res = self._winmm.waveInOpen(ctypes.byref(self._hwi), dev_num, ctypes.byref(wfx), 0, 0, 0)
         if res != 0:
             raise OSError(f"waveInOpen failed (err={res})")
+
+        # Use a 3-buffer ring so audio capture is continuous with zero gaps between chunks
+        self._ring: list[tuple[Any, Any]] = []
+        self._ring_idx = 0
+        self._closed = False
+        for _ in range(3):
+            buf = ctypes.create_string_buffer(self._chunk_bytes)
+            hdr = WAVEHDR()
+            hdr.lpData = ctypes.cast(buf, ctypes.c_char_p)
+            hdr.dwBufferLength = self._chunk_bytes
+            self._winmm.waveInPrepareHeader(self._hwi, ctypes.byref(hdr), ctypes.sizeof(hdr))
+            self._winmm.waveInAddBuffer(self._hwi, ctypes.byref(hdr), ctypes.sizeof(hdr))
+            self._ring.append((buf, hdr))
         self._winmm.waveInStart(self._hwi)
 
     def read_chunk(self) -> bytes:
+        if self._closed or not self._ring:
+            return b""
         c = self._ctypes
-        buf = c.create_string_buffer(self._chunk_bytes)
-        hdr = self._WAVEHDR()
-        hdr.lpData = c.cast(buf, c.c_char_p)
-        hdr.dwBufferLength = self._chunk_bytes
-        self._winmm.waveInPrepareHeader(self._hwi, c.byref(hdr), c.sizeof(hdr))
-        self._winmm.waveInAddBuffer(self._hwi, c.byref(hdr), c.sizeof(hdr))
+        buf, hdr = self._ring[self._ring_idx]
         deadline = time.monotonic() + 1.0
         while not (hdr.dwFlags & 0x00000001) and time.monotonic() < deadline:  # WHDR_DONE
-            time.sleep(0.01)
-        self._winmm.waveInUnprepareHeader(self._hwi, c.byref(hdr), c.sizeof(hdr))
-        return buf.raw[: int(hdr.dwBytesRecorded)]
+            time.sleep(0.005)
+        if not (hdr.dwFlags & 0x00000001):
+            # Timed out (e.g. mic unplugged) — reset driver before unpreparing to prevent DMA into freed memory
+            self.close()
+            return b""
+        data = buf.raw[: int(hdr.dwBytesRecorded)]
+        hdr.dwFlags &= ~0x00000001
+        hdr.dwBytesRecorded = 0
+        self._winmm.waveInAddBuffer(self._hwi, c.byref(hdr), c.sizeof(hdr))
+        self._ring_idx = (self._ring_idx + 1) % len(self._ring)
+        return data
 
     def close(self) -> None:
+        if getattr(self, "_closed", False):
+            return
+        self._closed = True
+        c = self._ctypes
         try:
             self._winmm.waveInStop(self._hwi)
             self._winmm.waveInReset(self._hwi)
+            for _buf, hdr in getattr(self, "_ring", []):
+                try:
+                    self._winmm.waveInUnprepareHeader(self._hwi, c.byref(hdr), c.sizeof(hdr))
+                except Exception:
+                    pass
             self._winmm.waveInClose(self._hwi)
         except Exception:
             pass
+        self._ring = []
 
 
 # ---------------------------------------------------------------------------
@@ -583,7 +716,7 @@ class HaVoiceManager:
 
                 ws_url = _ha_ws_url(str(self.cfg.get("ha_url") or ""))
                 token = str(self.cfg.get("ha_token") or "").strip()
-                ws = _SimpleWebSocket(ws_url, timeout=15.0)
+                ws = _SimpleWebSocket(ws_url, timeout=35.0)
                 if (ws.recv_json() or {}).get("type") != "auth_required":
                     return
                 ws.send_json({"type": "auth", "access_token": token})
@@ -633,7 +766,7 @@ class HaVoiceManager:
 
                 mic_id = str(self.cfg.get("voice_input_device") or "").strip()
                 if sys.platform != "win32" and shutil.which("parec"):
-                    cmd = ["parec", "--format=s16le", "--rate=16000", "--channels=1"]
+                    cmd = ["parec", "--format=s16le", "--rate=16000", "--channels=1", "--latency-msec=25", "--process-time-msec=20"]
                     if mic_id:
                         cmd.extend(["--device", mic_id])
                     rec_proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
@@ -661,7 +794,10 @@ class HaVoiceManager:
                         edata = (ev.get("event") or {}).get("data") or {}
                         if et == "tts-end":
                             tts_url = str((edata.get("tts_output") or {}).get("url") or "")
-                        elif et in ("run-end", "error"):
+                        elif et == "error":
+                            log.warning("HA Assist pipeline error: %s", edata)
+                            break
+                        elif et == "run-end":
                             break
                 if tts_url:
                     log.info("HA Assist: playing TTS reply")

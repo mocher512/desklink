@@ -250,8 +250,11 @@ class BrightnessController:
         if self._smooth_started:
             return
         self._smooth_started = True
+        self._notify_event = threading.Event()
+        self._notify_val: Optional[int] = None
         threading.Thread(target=self._smooth_fast_worker, name="bri-fast", daemon=True).start()
         threading.Thread(target=self._smooth_ext_worker, name="bri-ext", daemon=True).start()
+        threading.Thread(target=self._smooth_notify_worker, name="bri-notify", daemon=True).start()
 
     def _notify_changed(self, val: int) -> None:
         if self.on_brightness_changed is not None:
@@ -259,6 +262,17 @@ class BrightnessController:
                 self.on_brightness_changed(val)
             except Exception:
                 pass
+
+    def _smooth_notify_worker(self) -> None:
+        while True:
+            self._notify_event.wait(timeout=30.0)
+            self._notify_event.clear()
+            time.sleep(0.08)
+            with self._smooth_lock:
+                val = self._notify_val
+                self._notify_val = None
+            if val is not None:
+                self._notify_changed(val)
 
     def _publish_brightness_state(self, force_laptop: bool = False) -> None:
         self._publish("brightness", str(self.state["bri_all"]), True)
@@ -291,7 +305,9 @@ class BrightnessController:
                     lap_pct = self._map_for_mon(laptop_mon, val, cal)
                     self.last_write_ts = time.monotonic()
                     self._write_mon(laptop_mon, lap_pct)
-                self._notify_changed(val)
+                with self._smooth_lock:
+                    self._notify_val = val
+                self._notify_event.set()
                 pending_mqtt = True
             elif pending_mqtt:
                 # 180ms of quiet -> publish final settled values to MQTT once
@@ -343,9 +359,16 @@ class BrightnessController:
             if self.state["has_ext"]:
                 self.state["bri_ext"] = ext_v
             mvals = dict(self.state.get("monitor_values") or {})
-            for mname in list(mvals.keys()):
-                if self._is_mon_synced(mname):
-                    mvals[mname] = lap_v if "laptop" in mname.lower() else ext_v
+            lap_m, ext_ms, _, _ = self._split_monitors()
+            all_ms = ([lap_m] if lap_m is not None else []) + list(ext_ms)
+            if all_ms:
+                for m in all_ms:
+                    if self._is_mon_synced(m.name):
+                        mvals[m.name] = self._map_for_mon(m, val, cal)
+            else:
+                for mname in list(mvals.keys()):
+                    if self._is_mon_synced(mname):
+                        mvals[mname] = lap_v if "laptop" in mname.lower() else ext_v
             self.state["monitor_values"] = mvals
         self._fast_event.set()
         self._ext_event.set()

@@ -16,6 +16,7 @@ mkdir -p "$UNIT_DIR"
 cat > "$UNIT_DIR/desklink.service" << EOF
 [Unit]
 Description=DeskLink Home Assistant Agent
+PartOf=graphical-session.target
 After=graphical-session.target network-online.target
 
 [Service]
@@ -23,10 +24,10 @@ Type=simple
 WorkingDirectory=${APP_DIR}
 ExecStart=${BIN_PATH}
 Restart=always
-RestartSec=5
+RestartSec=2
 
 [Install]
-WantedBy=default.target
+WantedBy=graphical-session.target
 EOF
 
 systemctl --user daemon-reload

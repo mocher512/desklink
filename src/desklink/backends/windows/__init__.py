@@ -109,9 +109,9 @@ class WindowsBackend(PlatformBackend):
                 pass
 
     def ensure_single_instance(self) -> bool:
-        kernel32 = ctypes.windll.kernel32
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         self._mutex_handle = kernel32.CreateMutexW(None, False, "Local\\DeskLinkSingleInstanceMutex")
-        return kernel32.GetLastError() != 183
+        return ctypes.get_last_error() != 183
 
     def release_single_instance(self) -> None:
         if self._mutex_handle:
@@ -144,11 +144,15 @@ class WindowsBackend(PlatformBackend):
         }
 
     def _read_wmi_battery_watts(self) -> Optional[float]:
+        if psutil.sensors_battery() is None:
+            return None
+        com_init = False
         try:
-            from comtypes import CoInitialize
+            from comtypes import CoInitialize, CoUninitialize
             import win32com.client
 
             CoInitialize()
+            com_init = True
             wmi_obj = win32com.client.GetObject(r"winmgmts:\\.\root\wmi")
             for b in wmi_obj.ExecQuery("SELECT ChargeRate, DischargeRate FROM BatteryStatus"):
                 mw = max(int(b.ChargeRate or 0), int(b.DischargeRate or 0))
@@ -156,6 +160,13 @@ class WindowsBackend(PlatformBackend):
                     return round(mw / 1000.0, 1)
         except Exception:
             pass
+        finally:
+            if com_init:
+                try:
+                    from comtypes import CoUninitialize
+                    CoUninitialize()
+                except Exception:
+                    pass
         return None
 
     def read_hardware_telemetry(self, enabled_sensors: dict[str, bool]) -> dict[str, Any]:
@@ -205,8 +216,9 @@ class WindowsBackend(PlatformBackend):
         admin = is_windows_admin()
         if include_hardware and lhm_dll is not None:
             hw_vals = self._lhm.probe_once()
-            if hw_vals.get("battery_power") or self._read_wmi_battery_watts():
-                hw_vals["power_w"] = hw_vals.get("battery_power") or self._read_wmi_battery_watts()
+            bat_w = hw_vals.get("battery_power") or self._read_wmi_battery_watts()
+            if bat_w:
+                hw_vals["power_w"] = bat_w
             elif hw_vals.get("cpu_power") is not None or hw_vals.get("gpu_power") is not None:
                 hw_vals["power_w"] = round((hw_vals.get("cpu_power") or 0.0) + (hw_vals.get("gpu_power") or 0.0), 1)
 
@@ -328,22 +340,38 @@ class WindowsBackend(PlatformBackend):
 
     def screen_off(self) -> None:
         ctypes.windll.kernel32.SetThreadExecutionState(ES_SYSTEM_REQUIRED)
-        ctypes.windll.user32.SendMessageW(0xFFFF, 0x0112, 0xF170, 2)
+        res = ctypes.c_ulong(0)
+        ctypes.windll.user32.SendMessageTimeoutW(
+            0xFFFF, 0x0112, 0xF170, 2, 0x0002, 500, ctypes.byref(res)
+        )
 
     def lock_screen(self) -> None:
         ctypes.windll.user32.LockWorkStation()
 
+    def can_hibernate(self) -> bool:
+        try:
+            return bool(ctypes.windll.powrprof.IsPwrHibernateAllowed())
+        except Exception:
+            return True
+
     def suspend(self, hibernate: bool = False) -> None:
+        no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
         if hibernate:
-            subprocess.Popen(["shutdown", "/h"], creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
+            if not self.can_hibernate():
+                log.warning("Hibernate requested but not allowed on this Windows host")
+                return
+            subprocess.Popen(["shutdown", "/h"], creationflags=no_win)
         else:
-            ctypes.windll.user32.SendMessageW(0xFFFF, 0x0112, 0xF170, 2)
+            try:
+                ctypes.windll.powrprof.SetSuspendState(False, False, False)
+            except Exception as ex:
+                log.warning("SetSuspendState failed: %s", ex)
 
     def restart_os(self) -> None:
-        subprocess.Popen(["shutdown", "/r", "/t", "2"])
+        subprocess.Popen(["shutdown", "/r", "/t", "2"], creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
 
     def shutdown_os(self) -> None:
-        subprocess.Popen(["shutdown", "/s", "/t", "2"])
+        subprocess.Popen(["shutdown", "/s", "/t", "2"], creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
 
     def _startup_lnk(self) -> Path:
         return Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup" / "DeskLink.lnk"

@@ -143,7 +143,6 @@ def show_settings(ui, initial_tab: int = 0) -> None:
     ui._settings_root = win
     win.title("DeskLink — Ustawienia")
     win.configure(bg=APPLE_BG)
-    win.attributes("-topmost", True)
     win.resizable(True, True)
     apply_dark_titlebar(win)
 
@@ -178,6 +177,8 @@ def show_settings(ui, initial_tab: int = 0) -> None:
     ]
     tab_frames: list[tk.Frame] = [tk.Frame(tab_container, bg=APPLE_BG) for _ in tab_defs]
     tab_btns: list[tk.Label] = []
+    tab_scroll_cvs: dict[int, tk.Canvas] = {}
+    active_scroll_cv = {"cv": None}
 
     def _select_tab(idx: int):
         idx = max(0, min(len(tab_frames) - 1, int(idx)))
@@ -188,6 +189,8 @@ def show_settings(ui, initial_tab: int = 0) -> None:
                 fr.pack_forget()
         for i, b in enumerate(tab_btns):
             b.config(bg=APPLE_BLUE if i == idx else "#10131A", fg="#FFFFFF" if i == idx else "#A8B0BE")
+        if idx in tab_scroll_cvs:
+            active_scroll_cv["cv"] = tab_scroll_cvs[idx]
 
     for lbl_t, idx_t in tab_defs:
         b = tk.Label(
@@ -201,8 +204,8 @@ def show_settings(ui, initial_tab: int = 0) -> None:
 
     tab_gen, tab_sens, tab_light, tab_audio = tab_frames
 
-    # Unified full-width scrollable tab helper
-    active_scroll_cv = {"cv": None}
+    def _safe_ui(fn):
+        ui.post(lambda: fn() if (ui._settings_root is win and win.winfo_exists()) else None)
 
     def _global_wheel(ev):
         cv = active_scroll_cv["cv"]
@@ -231,6 +234,10 @@ def show_settings(ui, initial_tab: int = 0) -> None:
         sbar.pack(side="right", fill="y", padx=(4, 0))
         cv.bind("<Enter>", lambda _e, c=cv: active_scroll_cv.__setitem__("cv", c))
         body.bind("<Enter>", lambda _e, c=cv: active_scroll_cv.__setitem__("cv", c))
+        for ti, tf in enumerate(tab_frames):
+            if tf is tab_frame:
+                tab_scroll_cvs[ti] = cv
+                break
         return body
 
     def _make_scard(parent, title: str, title_color: str = APPLE_CYAN, toggle_var: tk.BooleanVar | None = None):
@@ -534,7 +541,7 @@ def show_settings(ui, initial_tab: int = 0) -> None:
     v_ambi_fps = tk.StringVar(master=win, value=str(cfg.get("ambilight_fps", 30)))
     v_ambi_tr = tk.StringVar(master=win, value=str(cfg.get("ambilight_transport", "webui") or "webui"))
     v_ambi_usb = tk.StringVar(master=win, value=str(cfg.get("ambilight_usb_port", "") or ""))
-    v_ambi_baud = tk.StringVar(master=win, value=str(cfg.get("ambilight_usb_baudrate", 230400)))
+    v_ambi_baud = tk.StringVar(master=win, value=str(cfg.get("ambilight_usb_baudrate", 115200)))
     v_ambi_ip = tk.StringVar(master=win, value=str(cfg.get("ambilight_wled_ip", "") or ""))
 
     _, whdr, w_c = _make_scard(l_body, "💡 WLED / AMBILIGHT (HYPERHDR)", APPLE_CYAN, toggle_var=v_ambi_en)
@@ -593,8 +600,7 @@ def show_settings(ui, initial_tab: int = 0) -> None:
                             fg=APPLE_GREEN if devs else APPLE_AMBER,
                         )
 
-                    if ui._settings_root is not None:
-                        win.after(0, _done)
+                    _safe_ui(_done)
 
                 threading.Thread(target=_bg, daemon=True).start()
 
@@ -642,13 +648,19 @@ def show_settings(ui, initial_tab: int = 0) -> None:
     tk.Label(wact, text="Port:", fg=APPLE_SUB, bg=APPLE_CARD, font=(UI_FONT, f_small)).pack(side="left", padx=(0, 6))
     tk.Entry(wact, textvariable=v_ambi_port, bg=APPLE_ELEV, fg=APPLE_TEXT, relief="flat", width=6, font=(UI_FONT, f_small)).pack(side="left", padx=(0, 12), ipady=3)
 
+    def _safe_int(val: str, default: int, lo: int, hi: int) -> int:
+        try:
+            return max(lo, min(hi, int(round(float(val.strip())))))
+        except Exception:
+            return default
+
     def _apply_led_live():
         updates = {
             "ambilight_transport": v_ambi_tr.get().strip(),
             "ambilight_usb_port": v_ambi_usb.get().strip(),
-            "ambilight_usb_baudrate": int(v_ambi_baud.get().strip() or "230400"),
+            "ambilight_usb_baudrate": _safe_int(v_ambi_baud.get(), 115200, 9600, 2000000),
             "ambilight_wled_ip": v_ambi_ip.get().strip(),
-            "ambilight_fps": int(v_ambi_fps.get().strip() or "30"),
+            "ambilight_fps": _safe_int(v_ambi_fps.get(), 30, 5, 120),
         }
         ui.cfg.update(updates)
         update_config(updates, ui._config_path)
@@ -656,10 +668,12 @@ def show_settings(ui, initial_tab: int = 0) -> None:
             status_lbl.config(text="Zapisano w config.json (włącz Ambilight i zapisz).", fg=APPLE_AMBER)
             return
         status_lbl.config(text="Zapisywanie do hyperhdr.db i restartowanie HyperHDR...", fg=APPLE_CYAN)
-        threading.Thread(
-            target=lambda: win.after(0, lambda res=ui.ambilight.apply_transport_config(): status_lbl.config(text=("✓ " if res[0] else "✕ ") + res[1], fg=APPLE_GREEN if res[0] else APPLE_RED)) if ui._settings_root else None,
-            daemon=True,
-        ).start()
+
+        def _bg():
+            res = ui.ambilight.apply_transport_config()
+            _safe_ui(lambda r=res: status_lbl.config(text=("✓ " if r[0] else "✕ ") + r[1], fg=APPLE_GREEN if r[0] else APPLE_RED))
+
+        threading.Thread(target=_bg, daemon=True).start()
 
     make_apple_btn(wact, "Zastosuj i przeładuj", _apply_led_live, bg=APPLE_BLUE, fg="#FFFFFF", font=(UI_FONT_SEMI, f_small), padx=10, pady=5).pack(side="left", padx=(0, 6))
     make_apple_btn(wact, "↻ Restartuj", lambda: threading.Thread(target=ui.ambilight.restart, daemon=True).start(), bg=APPLE_ELEV, fg=APPLE_AMBER, font=(UI_FONT_SEMI, f_small), padx=10, pady=5).pack(side="left", padx=(0, 6))
@@ -694,7 +708,7 @@ def show_settings(ui, initial_tab: int = 0) -> None:
             cl = JointSpaceClient(ip)
             pst = cl.pair_request(device_name=v_name.get().strip() or "DeskLink")
             if not pst:
-                win.after(0, lambda: status_lbl.config(text="✕ TV nie odpowiedział na parowanie (port 1926).", fg=APPLE_RED))
+                _safe_ui(lambda: status_lbl.config(text="✕ TV nie odpowiedział na parowanie (port 1926).", fg=APPLE_RED))
                 return
 
             def _ask_pin():
@@ -716,13 +730,13 @@ def show_settings(ui, initial_tab: int = 0) -> None:
                                 v_tv_name.set(str(info["name"]))
                             status_lbl.config(text="✓ Sparowano telewizor! Kliknij Zapisz.", fg=APPLE_GREEN)
 
-                        win.after(0, _ok)
+                        _safe_ui(_ok)
                     else:
-                        win.after(0, lambda: status_lbl.config(text="✕ Błędny PIN lub odrzucone parowanie.", fg=APPLE_RED))
+                        _safe_ui(lambda: status_lbl.config(text="✕ Błędny PIN lub odrzucone parowanie.", fg=APPLE_RED))
 
                 threading.Thread(target=_grant, daemon=True).start()
 
-            win.after(0, _ask_pin)
+            _safe_ui(_ask_pin)
 
         threading.Thread(target=_bg, daemon=True).start()
 
@@ -735,7 +749,7 @@ def show_settings(ui, initial_tab: int = 0) -> None:
         def _bg():
             pic = JointSpaceClient(ip, v_tv_user.get().strip(), v_tv_pass.get()).get_picture()
             msg = f"✓ TV OK: Kontrast {pic.get('contrast')}%, Jasność {pic.get('brightness')}%" if pic else "✕ Brak odpowiedzi / wymaga parowania PIN"
-            win.after(0, lambda: status_lbl.config(text=msg, fg=APPLE_GREEN if pic else APPLE_RED))
+            _safe_ui(lambda: status_lbl.config(text=msg, fg=APPLE_GREEN if pic else APPLE_RED))
 
         threading.Thread(target=_bg, daemon=True).start()
 
@@ -762,9 +776,12 @@ def show_settings(ui, initial_tab: int = 0) -> None:
     smap_cfg = cfg.get("monitor_sync_map") or {}
     row_idx = 1
 
-    def _add_cal_row(key: str, label: str, sync_init: bool, mul_i: float, off_i: int, min_i: int, max_i: int, color: str = APPLE_GREEN):
+    def _add_cal_row(
+        key: str, label: str, sync_init: bool, mul_i: float, off_i: int, min_i: int, max_i: int,
+        color: str = APPLE_GREEN, sync_var: tk.BooleanVar | None = None,
+    ):
         nonlocal row_idx
-        vs = tk.BooleanVar(master=win, value=sync_init)
+        vs = sync_var if sync_var is not None else tk.BooleanVar(master=win, value=sync_init)
         vmul = tk.StringVar(master=win, value=f"{mul_i:.2f}")
         voff = tk.StringVar(master=win, value=str(off_i))
         vmin = tk.StringVar(master=win, value=str(min_i))
@@ -800,6 +817,7 @@ def show_settings(ui, initial_tab: int = 0) -> None:
         int(cfg.get("wled_bri_min", 5)),
         int(cfg.get("wled_bri_max", 100)),
         color=APPLE_CYAN,
+        sync_var=v_ambi_sync,
     )
     if cfg.get("tv_enabled", False) or cfg.get("tv_ip"):
         _add_cal_row(
@@ -810,6 +828,7 @@ def show_settings(ui, initial_tab: int = 0) -> None:
             int(cfg.get("tv_offset", 0)),
             int(cfg.get("tv_min", 10)),
             int(cfg.get("tv_max", 100)),
+            sync_var=v_tv_sync,
         )
 
     # ================================================================
@@ -924,7 +943,7 @@ def show_settings(ui, initial_tab: int = 0) -> None:
         status_lbl.config(text="Test mikrofonu (6 s) — mów do mikrofonu (zielony=OK, żółty=głośno, czerwony=przester)", fg=APPLE_CYAN)
         ui.voice.start_mic_vu_test(
             sel_in_id["id"],
-            on_level=lambda lv: win.after(0, lambda x=lv: _draw_vu(x)) if ui._settings_root is win else None,
+            on_level=lambda lv: _safe_ui(lambda x=lv: _draw_vu(x)),
             duration=6.0,
         )
 
@@ -946,7 +965,8 @@ def show_settings(ui, initial_tab: int = 0) -> None:
     f_dac = tk.Frame(ar_grid, bg=APPLE_CARD)
     f_dac.grid(row=0, column=1, sticky="ew", padx=(12, 0), pady=4)
     tk.Label(f_dac, text="Fizyczny DAC / wyjście USB", fg=APPLE_SUB, bg=APPLE_CARD, font=(UI_FONT, f_small)).pack(anchor="w")
-    ttk.Combobox(f_dac, textvariable=v_ary_phys, values=list(out_map.values()), font=(UI_FONT, f_body)).pack(fill="x", pady=(3, 0))
+    phys_dac_vals = [v for v in out_map.values() if v and "desklink_arylic_virtual" not in v]
+    ttk.Combobox(f_dac, textvariable=v_ary_phys, values=phys_dac_vals, font=(UI_FONT, f_body)).pack(fill="x", pady=(3, 0))
 
     def _apply_arylic_now():
         updates = {
@@ -1040,13 +1060,14 @@ def show_settings(ui, initial_tab: int = 0) -> None:
                 "notification_sounds": bool(v_notif_snd.get()),
                 "ambilight_enabled": bool(v_ambi_en.get()),
                 "ambilight_port": ambi_port,
-                "ambilight_fps": int(v_ambi_fps.get().strip() or "30"),
+                "ambilight_fps": _safe_int(v_ambi_fps.get(), 30, 5, 120),
                 "ambilight_transport": v_ambi_tr.get().strip() or "webui",
                 "ambilight_usb_port": v_ambi_usb.get().strip(),
-                "ambilight_usb_baudrate": int(v_ambi_baud.get().strip() or "230400"),
+                "ambilight_usb_baudrate": _safe_int(v_ambi_baud.get(), 115200, 9600, 2000000),
                 "ambilight_wled_ip": v_ambi_ip.get().strip(),
                 "ambilight_auto_off_on_display_off": bool(v_ambi_off.get()),
-                "ambilight_auto_resume": bool(v_ambi_res.get()),
+                "ambilight_auto_resume": bool(v_ambi_off.get()),
+                "ambilight_sync_brightness": bool(v_ambi_sync.get()),
                 "sync_laptop_keys": bool(v_fn_sync.get()),
                 "monitor_sync_map": new_smap,
                 "monitor_calibrations": new_cals,
@@ -1056,6 +1077,7 @@ def show_settings(ui, initial_tab: int = 0) -> None:
                 "tv_user": v_tv_user.get().strip(),
                 "tv_pass": v_tv_pass.get(),
                 "tv_use_contrast_as_brightness": bool(v_tv_con_as_bri.get()),
+                "tv_sync_with_screens": bool(v_tv_sync.get()),
                 "arylic_enabled": bool(v_ary_en.get()),
                 "arylic_ip": v_ary_ip.get().strip(),
                 "arylic_virtual_100": bool(v_ary_v100.get()),
@@ -1068,7 +1090,7 @@ def show_settings(ui, initial_tab: int = 0) -> None:
                 "voice_pipeline_name": v_pipe_name.get().strip(),
                 "enabled_sensors": {sid: bool(v.get()) for sid, v in ha_sensor_vars.items()},
                 "ui_sensors": {sid: bool(v.get()) for sid, v in ui_sensor_vars.items()},
-                "sensor_default_max_age": max(1, int(float(v_def_age.get().strip() or "30"))),
+                "sensor_default_max_age": _safe_int(v_def_age.get(), 30, 1, 86400),
                 "sensor_overrides": _collect_sensor_overrides(),
             }
         )

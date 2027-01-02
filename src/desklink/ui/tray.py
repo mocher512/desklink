@@ -24,12 +24,14 @@ from desklink.state import AppState
 
 log = logging.getLogger("desklink.ui.tray")
 
-_hover_state = {"ts": 0.0, "x": -9999, "y": -9999}
+_hover_state: dict[str, Optional[float | int]] = {"ts": 0.0, "x": None, "y": None}
 
 
 def get_tray_hover_x() -> Optional[int]:
-    if _hover_state["x"] > 0 and (time.monotonic() - _hover_state["ts"]) < 5.0:
-        return int(_hover_state["x"])
+    hx = _hover_state["x"]
+    ts = float(_hover_state["ts"] or 0.0)
+    if hx is not None and (time.monotonic() - ts) < 5.0:
+        return int(hx)
     return None
 
 
@@ -358,7 +360,13 @@ class TrayController:
         self._stop_event = threading.Event()
         self._scroll_lock = threading.Lock()
         self._scroll_pending: dict[str, Optional[int]] = {"val": None}
+        self._win_scroll_delta: int = 0
         self._scroll_event = threading.Event()
+        self._update_lock = threading.Lock()
+        self._last_icon_sig: Optional[tuple] = None
+        self._last_tip: Optional[str] = None
+        self._sni_scroll_acc: int = 0
+        self._sni_scroll_ts: float = 0.0
         self._hook_proc_ref = None
 
     def _is_tv_only(self) -> bool:
@@ -366,25 +374,34 @@ class TrayController:
         return has_tv and not self.state["has_laptop"] and not self.state["has_ext"]
 
     def _make_click_debouncer(self, on_single: Callable[[], None], on_double: Callable[[], None]):
+        click_lock = threading.Lock()
         click_state: dict = {"last_ts": 0.0, "timer": None}
 
         def _cancel() -> None:
-            if click_state["timer"] is not None:
-                click_state["timer"].cancel()
-                click_state["timer"] = None
-            click_state["last_ts"] = 0.0
+            with click_lock:
+                if click_state["timer"] is not None:
+                    click_state["timer"].cancel()
+                    click_state["timer"] = None
+                click_state["last_ts"] = 0.0
 
         def _on_click() -> None:
-            now = time.monotonic()
-            if (now - click_state["last_ts"]) < 0.35:
-                _cancel()
+            fire_double = False
+            with click_lock:
+                now = time.monotonic()
+                if (now - click_state["last_ts"]) < 0.35:
+                    if click_state["timer"] is not None:
+                        click_state["timer"].cancel()
+                        click_state["timer"] = None
+                    click_state["last_ts"] = 0.0
+                    fire_double = True
+                else:
+                    click_state["last_ts"] = now
+                    t = threading.Timer(0.32, on_single)
+                    t.daemon = True
+                    click_state["timer"] = t
+                    t.start()
+            if fire_double:
                 on_double()
-            else:
-                click_state["last_ts"] = now
-                t = threading.Timer(0.32, on_single)
-                t.daemon = True
-                click_state["timer"] = t
-                t.start()
 
         return _on_click, _cancel
 
@@ -481,39 +498,39 @@ class TrayController:
                 if not self._scroll_event.wait(0.5):
                     continue
                 self._scroll_event.clear()
-                time.sleep(0.06)
                 with self._scroll_lock:
-                    val = self._scroll_pending["val"]
-                    self._scroll_pending["val"] = None
-                if val is not None:
-                    if self._is_tv_only():
-                        self.mqtt_agent.set_tv_contrast(val)
+                    delta = self._win_scroll_delta
+                    self._win_scroll_delta = 0
+                if delta == 0:
+                    continue
+                if self._is_tv_only():
+                    nxt = max(0, min(100, int(self.state["tv_contrast"]) + delta))
+                    self.state["tv_contrast"] = nxt
+                    self.update()
+                    if self.tv_ctrl is not None:
+                        self.tv_ctrl.set_effective_brightness(nxt)
                     else:
-                        self.brightness.set_brightness_target("all", val)
+                        self.mqtt_agent.set_tv_contrast(nxt)
+                else:
+                    self.brightness.adjust_brightness_smooth(delta)
 
         def _on_mouse(nCode, wParam, lParam):
             if nCode >= 0 and wParam == WM_MOUSEWHEEL and self._icon is not None and getattr(self._icon, "visible", False):
                 try:
                     now = time.monotonic()
-                    if (now - _hover_state["ts"]) < 3.0:
+                    hx, hy = _hover_state["x"], _hover_state["y"]
+                    if hx is not None and hy is not None and (now - float(_hover_state["ts"] or 0.0)) < 3.0:
                         pt = wt.POINT()
                         if user32.GetCursorPos(ctypes.byref(pt)):
-                            if abs(pt.x - _hover_state["x"]) <= 40 and abs(pt.y - _hover_state["y"]) <= 40:
+                            if abs(pt.x - int(hx)) <= 40 and abs(pt.y - int(hy)) <= 40:
                                 _hover_state["ts"] = now
                                 ms = ctypes.cast(lParam, ctypes.POINTER(_MSLLHOOKSTRUCT)).contents
                                 delta = ctypes.c_short((ms.mouseData >> 16) & 0xFFFF).value
-                                step = 5 if delta > 0 else -5
-                                if self._is_tv_only():
+                                if delta != 0:
+                                    step = 5 if delta > 0 else -5
                                     with self._scroll_lock:
-                                        base_cur = self.state["tv_contrast"]
-                                        cur = self._scroll_pending["val"] if self._scroll_pending["val"] is not None else base_cur
-                                        nxt = max(0, min(100, cur + step))
-                                        self._scroll_pending["val"] = nxt
-                                        self.state["tv_contrast"] = nxt
+                                        self._win_scroll_delta += step
                                     self._scroll_event.set()
-                                    threading.Thread(target=self.update, daemon=True).start()
-                                else:
-                                    self.brightness.adjust_brightness_smooth(step)
                                 return 1
                 except Exception:
                     pass
@@ -536,21 +553,56 @@ class TrayController:
         threading.Thread(target=_hook_thread, daemon=True, name="DeskLinkScrollHook").start()
 
     def update(self) -> None:
-        if self._sni is not None and self._sni.visible:
+        with self._update_lock:
+            sig = self._current_icon_signature()
+            if self._sni is not None and self._sni.visible:
+                try:
+                    img, tip = self._build_icon_and_tip()
+                    if sig == self._last_icon_sig and tip == self._last_tip:
+                        return
+                    self._last_icon_sig = sig
+                    self._last_tip = tip
+                    self._sni.update(img, tip)
+                except Exception:
+                    pass
+                return
+            if self._icon is None or not getattr(self._icon, "visible", False):
+                return
             try:
                 img, tip = self._build_icon_and_tip()
-                self._sni.update(img, tip)
+                if sig != self._last_icon_sig:
+                    self._last_icon_sig = sig
+                    self._icon.icon = img
+                if tip != self._last_tip:
+                    self._last_tip = tip
+                    self._icon.title = tip
             except Exception:
                 pass
-            return
-        if self._icon is None or not getattr(self._icon, "visible", False):
-            return
-        try:
-            img, tip = self._build_icon_and_tip()
-            self._icon.icon = img
-            self._icon.title = tip
-        except Exception:
-            pass
+
+    def _current_icon_signature(self) -> tuple:
+        tv_only = self._is_tv_only()
+        cal_active = is_brightness_calibration_active(self.brightness.calibration())
+        bri = self.state["tv_contrast"] if tv_only else (
+            self.state["bri_all"] if (cal_active or not self.state["has_ext"]) else self.state["bri_ext"]
+        )
+        wled_cfg = self.ambilight.enabled
+        return (
+            bri,
+            bool(self.state["mqtt_connected"]),
+            bool(self.state["auto_brightness"]),
+            bool(self.state["ambilight_on"]) if wled_cfg else False,
+            bool(self.cfg.get("ha_enabled", True)),
+            wled_cfg,
+            bool(self.state.get("wled_ok", True)) if wled_cfg else True,
+            self.state.get("ambilight_mode", "Ekran (Ambilight)") == "Ekran (Ambilight)",
+            bool(self.cfg.get("notifications_enabled", True)) or bool(self.cfg.get("voice_tts_enabled", False)),
+            bool(self.state.get("notifications_muted", False)),
+            bool(self.arylic and self.arylic.enabled),
+            bool(self.state.get("arylic_ok", True)),
+            bool(self.tv_ctrl and self.tv_ctrl.enabled),
+            bool(self.state.get("tv_ok", True)),
+            bool(self.state.get("voice_listening", False)),
+        )
 
     def _build_icon_and_tip(self) -> tuple[Image.Image, str]:
         tv_only = self._is_tv_only()
@@ -630,7 +682,17 @@ class TrayController:
         webbrowser.open(f"http://{host}:{port}")
 
     def _handle_linux_scroll(self, delta: int) -> None:
-        step = 5 if delta > 0 else -5
+        if not delta:
+            return
+        now = time.monotonic()
+        if (now - self._sni_scroll_ts) > 0.35:
+            self._sni_scroll_acc = 0
+        self._sni_scroll_ts = now
+        self._sni_scroll_acc += int(delta)
+        if abs(self._sni_scroll_acc) < 15:
+            return
+        step = 5 if self._sni_scroll_acc > 0 else -5
+        self._sni_scroll_acc = 0
         if self._is_tv_only():
             nxt = max(0, min(100, int(self.state["tv_contrast"]) + step))
             self.state["tv_contrast"] = nxt

@@ -91,12 +91,16 @@ def read_hwmon(groups: set[str], root: Path = HWMON_ROOT) -> dict[str, Any]:
     want_storage = "storage" in groups
     want_mb = "motherboard" in groups
 
+    cpu_fallback: Optional[float] = None
+    gpu_fallback: Optional[float] = None
+
     for hw in sorted(root.glob("hwmon*")):
         driver = (_read_text(hw / "name") or "").lower()
         is_cpu = any(k in driver for k in ("coretemp", "k10temp", "zenpower", "cpu_thermal", "acpitz"))
         is_gpu = any(k in driver for k in ("amdgpu", "nouveau", "i915", "xe", "radeon"))
         is_disk = any(k in driver for k in ("nvme", "drivetemp", "sata"))
-        is_mb = not (is_cpu or is_gpu or is_disk)
+        is_non_mb = any(k in driver for k in ("iwlwifi", "mt79", "ath", "rtw", "bat", "ucsi", "spd5118", "hid"))
+        is_mb = not (is_cpu or is_gpu or is_disk or is_non_mb)
 
         if (is_cpu and not want_cpu) and not want_mb:
             continue
@@ -110,12 +114,18 @@ def read_hwmon(groups: set[str], root: Path = HWMON_ROOT) -> dict[str, Any]:
             if temp_c <= 0 or temp_c >= 125:
                 continue
             label = (_read_text(tf.with_name(tf.name.replace("_input", "_label"))) or "").lower()
-            if is_cpu and want_cpu and out["cpu_temp"] is None:
-                if any(k in label for k in ("package", "tctl", "tdie", "core 0", "")) or not label:
-                    out["cpu_temp"] = temp_c
-            elif is_gpu and want_gpu and out["gpu_temp"] is None:
-                if any(k in label for k in ("edge", "junction", "core", "")) or not label:
-                    out["gpu_temp"] = temp_c
+            if is_cpu and want_cpu:
+                if any(k in label for k in ("package", "tctl", "tdie")):
+                    if out["cpu_temp"] is None:
+                        out["cpu_temp"] = temp_c
+                elif cpu_fallback is None and ("core 0" in label or not label):
+                    cpu_fallback = temp_c
+            elif is_gpu and want_gpu:
+                if any(k in label for k in ("edge", "junction", "core")):
+                    if out["gpu_temp"] is None:
+                        out["gpu_temp"] = temp_c
+                elif gpu_fallback is None:
+                    gpu_fallback = temp_c
             elif is_disk and want_storage and temp_c < 95.0:
                 out["disk_temp"] = round(max(out["disk_temp"] or 0.0, temp_c), 1)
             elif is_mb and want_mb and out["mb_temp"] is None:
@@ -137,6 +147,11 @@ def read_hwmon(groups: set[str], root: Path = HWMON_ROOT) -> dict[str, Any]:
                 if uw is not None and uw > 0:
                     out["gpu_power"] = round(uw / 1_000_000.0, 1)
                     break
+
+    if out["cpu_temp"] is None and cpu_fallback is not None:
+        out["cpu_temp"] = cpu_fallback
+    if out["gpu_temp"] is None and gpu_fallback is not None:
+        out["gpu_temp"] = gpu_fallback
 
     return out
 

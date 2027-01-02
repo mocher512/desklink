@@ -70,6 +70,7 @@ class UiController:
         self._popup_root: Optional[tk.Toplevel] = None
         self._settings_root: Optional[tk.Toplevel] = None
         self._advanced_root: Optional[tk.Toplevel] = None
+        self._active_banners: list[tk.Toplevel] = []
         self._trigger_path = get_app_dir() / ".open_popup"
 
     def start(self) -> None:
@@ -78,6 +79,10 @@ class UiController:
     def stop(self) -> None:
         self._stop_event.set()
         self._queue.put(("quit", None))
+
+    def post(self, fn: Callable[[], None]) -> None:
+        """Thread-safe dispatch of a callable onto the Tkinter mainloop thread."""
+        self._queue.put(("call", fn))
 
     def open_popup(self) -> None:
         self._queue.put(("popup", None))
@@ -117,6 +122,8 @@ class UiController:
                         self._show_advanced(initial_target=payload)
                     elif action == "banner" and isinstance(payload, NotificationRequest):
                         self._show_banner(payload)
+                    elif action == "call" and callable(payload):
+                        payload()
                     elif action == "quit":
                         self._tk_root.destroy()
                         return
@@ -156,6 +163,8 @@ class UiController:
         ).pack(anchor="w", padx=14, pady=(2, 12))
 
         def _close(_e=None):
+            if win in self._active_banners:
+                self._active_banners.remove(win)
             try:
                 win.destroy()
             except Exception:
@@ -166,7 +175,10 @@ class UiController:
         w = max(320, win.winfo_reqwidth())
         h = win.winfo_reqheight()
         sw = win.winfo_screenwidth()
-        win.geometry(f"{w}x{h}+{sw - w - 20}+24")
+        self._active_banners = [b for b in self._active_banners if b.winfo_exists()]
+        offset_y = 24 + sum((b.winfo_height() or 86) + 10 for b in self._active_banners)
+        self._active_banners.append(win)
+        win.geometry(f"{w}x{h}+{sw - w - 20}+{offset_y}")
         win.after(int(max(2, req.duration) * 1000), _close)
 
     def _close_popup(self) -> None:

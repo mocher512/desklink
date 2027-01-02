@@ -208,7 +208,7 @@ class TestAmbilightLazy(unittest.TestCase):
         ip_cfg = build_hyperhdr_device_config("ip", wled_ip="192.168.1.155", led_count=60)
         self.assertEqual(ip_cfg["type"], "wled")
         self.assertEqual(ip_cfg["host"], "192.168.1.155")
-        self.assertTrue(ip_cfg["restoreOriginalState"])
+        self.assertFalse(ip_cfg["restoreOriginalState"])
 
         self.assertIsNone(build_hyperhdr_device_config("webui"))
 
@@ -693,6 +693,59 @@ class TestRefactorRegressions(unittest.TestCase):
             popen_mock.assert_called_once()
             cmd_str = " ".join(popen_mock.call_args.args[0])
             self.assertIn("History.Remove('agd_postep_opiekacz', 'desklink', 'DeskLink')", cmd_str)
+
+    def test_clean_subprocess_env_and_hwmon_priority(self):
+        from desklink.config import clean_subprocess_env
+        from desklink.backends.linux.telemetry import read_hwmon
+
+        env = clean_subprocess_env(c_locale=True)
+        self.assertEqual(env.get("LC_ALL"), "C")
+        self.assertEqual(env.get("LANG"), "C")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # CPU hwmon where temp1 is Core 0 (45C) and temp2 is Package id 0 (62C)
+            hw0 = root / "hwmon0"
+            hw0.mkdir()
+            (hw0 / "name").write_text("coretemp\n", encoding="utf-8")
+            (hw0 / "temp1_label").write_text("Core 0\n", encoding="utf-8")
+            (hw0 / "temp1_input").write_text("45000\n", encoding="utf-8")
+            (hw0 / "temp2_label").write_text("Package id 0\n", encoding="utf-8")
+            (hw0 / "temp2_input").write_text("62000\n", encoding="utf-8")
+
+            # Wi-Fi card must NOT be picked up as motherboard temp
+            hw1 = root / "hwmon1"
+            hw1.mkdir()
+            (hw1 / "name").write_text("iwlwifi_1\n", encoding="utf-8")
+            (hw1 / "temp1_input").write_text("51000\n", encoding="utf-8")
+
+            res = read_hwmon({"cpu", "motherboard"}, root=root)
+            self.assertEqual(res["cpu_temp"], 62.0)
+            self.assertIsNone(res["mb_temp"])
+
+    def test_ambilight_screen_brightness_ignored_when_off(self):
+        from unittest import mock
+        from desklink.ambilight import HyperHDRManager
+
+        cfg = default_config()
+        cfg["ambilight_enabled"] = True
+        cfg["ambilight_wled_ip"] = "192.168.1.53"
+        state = AppState()
+        state["ambilight_on"] = False
+        state["ambilight_sync_brightness"] = True
+        mgr = HyperHDRManager(cfg, state, lambda *a: None, lambda: None)
+
+        with mock.patch("desklink.ambilight.set_wled_http_brightness") as http_bri:
+            mgr.on_screen_brightness_change(75)
+            http_bri.assert_not_called()
+
+    def test_tray_hover_x_supports_negative_coordinates(self):
+        from desklink.ui import tray as tray_mod
+
+        tray_mod._hover_state["x"] = -450
+        tray_mod._hover_state["y"] = 1050
+        tray_mod._hover_state["ts"] = time.monotonic()
+        self.assertEqual(tray_mod.get_tray_hover_x(), -450)
 
 
 if __name__ == "__main__":

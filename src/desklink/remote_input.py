@@ -136,14 +136,21 @@ class RemoteInputServer:
             def log_message(self, fmt, *args):
                 pass
 
-            def _cors(self):
-                self.send_header("Access-Control-Allow-Origin", "*")
-                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-                self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            def _origin_allowed(self) -> bool:
+                origin = (self.headers.get("Origin") or "").strip()
+                if not origin:
+                    return True
+                host = (self.headers.get("Host") or "").strip().lower()
+                if not host:
+                    return False
+                return origin.lower() in (f"http://{host}", f"https://{host}")
 
             def do_OPTIONS(self):
+                if not self._origin_allowed():
+                    self.send_response(403)
+                    self.end_headers()
+                    return
                 self.send_response(204)
-                self._cors()
                 self.end_headers()
 
             def do_GET(self):
@@ -151,11 +158,14 @@ class RemoteInputServer:
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
-                self._cors()
                 self.end_headers()
                 self.wfile.write(body)
 
             def do_POST(self):
+                if not self._origin_allowed():
+                    self.send_response(403)
+                    self.end_headers()
+                    return
                 length = int(self.headers.get("Content-Length", "0") or "0")
                 raw = self.rfile.read(min(length, 8192)) if length > 0 else b"{}"
                 try:
@@ -178,7 +188,6 @@ class RemoteInputServer:
                     backend.press_special_key(str(data.get("key", "")))
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
-                self._cors()
                 self.end_headers()
                 self.wfile.write(b'{"ok":true}')
 

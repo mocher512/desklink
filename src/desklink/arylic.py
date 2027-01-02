@@ -75,6 +75,16 @@ class ArylicClient:
         except Exception:
             return False
 
+    def switch_to_usb(self) -> bool:
+        if not self.ip:
+            return False
+        url = f"http://{self.ip}/httpapi.asp?command=setPlayerCmd:switchmode:PCUSB"
+        try:
+            with urllib.request.urlopen(url, timeout=2.0) as resp:
+                return resp.status == 200
+        except Exception:
+            return False
+
 
 class ArylicBridge:
     """Bidirectional OS <-> Arylic 1:1 volume bridge with ad-hoc PipeWire virtual sink on Linux."""
@@ -91,8 +101,11 @@ class ArylicBridge:
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._last_os_vol: Optional[int] = None
+        self._last_os_mute: Optional[bool] = None
         self._last_arylic_vol: Optional[int] = None
+        self._last_arylic_mute: Optional[bool] = None
         self._last_write_ts = 0.0
+        self._last_usb_switch_ts = 0.0
         self.state["arylic_enabled"] = self.enabled
 
     @property
@@ -176,6 +189,16 @@ class ArylicBridge:
         if not phys or not pw_link:
             return
         try:
+            chk = subprocess.run([pw_link, "-l"], capture_output=True, text=True, timeout=1.5, check=False)
+            out = chk.stdout or ""
+            need_fl = f"{phys}:playback_FL" not in out or f"{VIRTUAL_SINK_NAME}:monitor_FL" not in out
+            need_fr = f"{phys}:playback_FR" not in out or f"{VIRTUAL_SINK_NAME}:monitor_FR" not in out
+            if not need_fl and not need_fr:
+                return
+            pactl = shutil.which("pactl")
+            if pactl:
+                subprocess.run([pactl, "set-sink-volume", phys, "100%"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5, check=False)
+                subprocess.run([pactl, "set-sink-mute", phys, "0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5, check=False)
             subprocess.run(
                 [pw_link, f"{VIRTUAL_SINK_NAME}:monitor_FL", f"{phys}:playback_FL"],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5, check=False,
@@ -205,11 +228,48 @@ class ArylicBridge:
     def set_mute(self, muted: bool) -> bool:
         if not self.enabled:
             return False
-        ok = self._client().set_mute(muted)
+        m = bool(muted)
+        self._last_write_ts = time.monotonic()
+        ok = self._client().set_mute(m)
         if ok:
-            self.state["muted"] = bool(muted)
+            self._last_arylic_mute = m
+            self._last_os_mute = m
+            self.state["muted"] = m
+            self._set_linux_virtual_sink_mute(m)
             self._on_ui_refresh()
         return ok
+
+    def _get_linux_virtual_sink_mute(self) -> Optional[bool]:
+        if sys.platform == "win32":
+            return None
+        pactl = shutil.which("pactl")
+        if not pactl:
+            return None
+        try:
+            r = subprocess.run(
+                [pactl, "get-sink-mute", VIRTUAL_SINK_NAME],
+                capture_output=True, text=True, timeout=1.5, check=False,
+            )
+            if r.returncode != 0:
+                return None
+            low = r.stdout.lower()
+            if "yes" in low or "tak" in low:
+                return True
+            if "no" in low or "nie" in low:
+                return False
+            return None
+        except Exception:
+            return None
+
+    def _set_linux_virtual_sink_mute(self, muted: bool) -> None:
+        if sys.platform == "win32":
+            return
+        pactl = shutil.which("pactl")
+        if pactl:
+            try:
+                subprocess.run([pactl, "set-sink-mute", VIRTUAL_SINK_NAME, "1" if muted else "0"], timeout=1.5, check=False)
+            except Exception:
+                pass
 
     def _get_linux_virtual_sink_vol(self) -> Optional[int]:
         if sys.platform == "win32":
@@ -260,31 +320,63 @@ class ArylicBridge:
                 if tick % 4 == 0:
                     self._ensure_linux_pw_links()
                 tick += 1
-                # 1) Check if OS virtual sink slider changed (Linux)
+                # 1) Check if OS virtual sink slider or mute changed (Linux)
                 os_vol = self._get_linux_virtual_sink_vol()
+                os_mute = self._get_linux_virtual_sink_mute()
                 if os_vol is not None and self._last_os_vol is not None and os_vol != self._last_os_vol:
                     self._last_os_vol = os_vol
                     self.set_volume(os_vol)
                     self._stop.wait(0.6)
                     continue
+                if os_mute is not None and self._last_os_mute is not None and os_mute != self._last_os_mute:
+                    self._last_os_mute = os_mute
+                    self.set_mute(os_mute)
+                    self._stop.wait(0.6)
+                    continue
                 if os_vol is not None:
                     self._last_os_vol = os_vol
+                if os_mute is not None:
+                    self._last_os_mute = os_mute
 
-                # 2) Poll Arylic hardware knob / Spotify Connect volume
+                # 2) Poll Arylic hardware knob / Spotify Connect volume & mute
                 if (time.monotonic() - self._last_write_ts) > 1.2:
-                    res = self._client().get_volume()
+                    st = self._client().get_status()
+                    res = None
+                    if st and "vol" in st:
+                        try:
+                            res = (max(0, min(100, int(st["vol"]))), str(st.get("mute", "0")) == "1")
+                        except Exception:
+                            res = None
                     if res is not None:
                         av, muted = res
                         was_ok = self.state.get("arylic_ok", False)
                         self.state["arylic_ok"] = True
                         self.state["arylic_volume"] = av
-                        if self._last_arylic_vol != av or not was_ok:
+                        # Auto-switch Arylic back to PCUSB (mode 51) if PC audio is playing
+                        # and Arylic is sitting idle on Wi-Fi (mode != 51, status != play)
+                        mode = str(st.get("mode", "")) if st else ""
+                        status = str(st.get("status", "")).lower() if st else ""
+                        if (
+                            self.state.get("playing")
+                            and mode != "51"
+                            and status != "play"
+                            and (time.monotonic() - self._last_usb_switch_ts) > 10.0
+                        ):
+                            self._last_usb_switch_ts = time.monotonic()
+                            if self._client().switch_to_usb():
+                                log.info("Arylic auto-switched from mode=%s (%s) back to PCUSB", mode, status)
+                        changed = (self._last_arylic_vol != av) or (self._last_arylic_mute != muted) or (not was_ok)
+                        if changed:
                             self._last_arylic_vol = av
+                            self._last_arylic_mute = muted
                             self.state["volume"] = av
                             self.state["muted"] = muted
                             if os_vol is not None and os_vol != av:
                                 self._last_os_vol = av
                                 self._set_linux_virtual_sink_vol(av)
+                            if os_mute is not None and os_mute != muted:
+                                self._last_os_mute = muted
+                                self._set_linux_virtual_sink_mute(muted)
                             self._on_ui_refresh()
                     else:
                         if self.state.get("arylic_ok"):

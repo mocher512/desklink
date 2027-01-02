@@ -3,9 +3,12 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import socket
 import sys
+import tempfile
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +16,44 @@ from desklink import __version__
 from desklink.sensors import SENSOR_CATALOG, default_enabled_sensors
 
 log = logging.getLogger("desklink.config")
+
+_CONFIG_LOCK = threading.RLock()
+
+
+def clean_subprocess_env(
+    extra: dict[str, str] | None = None,
+    *,
+    c_locale: bool = False,
+) -> dict[str, str]:
+    """Return an environment safe for spawning system binaries from PyInstaller bundles."""
+    env = os.environ.copy()
+    if sys.platform != "win32":
+        orig_ld = env.get("LD_LIBRARY_PATH_ORIG")
+        if orig_ld is not None:
+            if orig_ld:
+                env["LD_LIBRARY_PATH"] = orig_ld
+            else:
+                env.pop("LD_LIBRARY_PATH", None)
+        elif getattr(sys, "frozen", False):
+            meipass = getattr(sys, "_MEIPASS", "") or ""
+            cur_ld = env.get("LD_LIBRARY_PATH", "")
+            if cur_ld and meipass:
+                kept = [p for p in cur_ld.split(":") if p and not p.startswith(meipass)]
+                if kept:
+                    env["LD_LIBRARY_PATH"] = ":".join(kept)
+                else:
+                    env.pop("LD_LIBRARY_PATH", None)
+            elif cur_ld and "_internal" in cur_ld:
+                env.pop("LD_LIBRARY_PATH", None)
+        uid = os.getuid() if hasattr(os, "getuid") else 1000
+        env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{uid}")
+        env.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path=/run/user/{uid}/bus")
+    if c_locale:
+        env["LC_ALL"] = "C"
+        env["LANG"] = "C"
+    if extra:
+        env.update(extra)
+    return env
 
 
 def get_app_dir() -> Path:
@@ -71,7 +112,7 @@ def default_config() -> dict[str, Any]:
         "ambilight_mode": "Ekran (Ambilight)",
         "ambilight_transport": "webui",  # "usb" (Adalight COM/tty), "ip" (WLED IP), or "webui" (manual)
         "ambilight_usb_port": "",
-        "ambilight_usb_baudrate": 230400,
+        "ambilight_usb_baudrate": 115200,
         "ambilight_wled_ip": "",
         "ambilight_fps": 30,
         "wled_bri_multiplier": 1.0,
@@ -156,22 +197,23 @@ def _migrate_legacy_sensor_flags(raw: dict[str, Any]) -> dict[str, bool]:
 def load_config(config_path: Path | None = None) -> dict[str, Any]:
     path = config_path or (get_app_dir() / "config.json")
     cfg = default_config()
-    try:
-        if path.exists():
-            raw = json.loads(path.read_text(encoding="utf-8-sig"))
-            if isinstance(raw, dict):
-                cfg.update(raw)
-                cfg["enabled_sensors"] = _migrate_legacy_sensor_flags(raw)
-                if isinstance(raw.get("ui_sensors"), dict):
-                    ui_s = dict(cfg["enabled_sensors"])
-                    for spec in SENSOR_CATALOG:
-                        if spec.id in raw["ui_sensors"]:
-                            ui_s[spec.id] = bool(raw["ui_sensors"][spec.id])
-                    cfg["ui_sensors"] = ui_s
-                else:
-                    cfg["ui_sensors"] = dict(cfg["enabled_sensors"])
-    except Exception as ex:
-        log.error("Config load error (%s): %s", path, ex)
+    with _CONFIG_LOCK:
+        try:
+            if path.exists():
+                raw = json.loads(path.read_text(encoding="utf-8-sig"))
+                if isinstance(raw, dict):
+                    cfg.update(raw)
+                    cfg["enabled_sensors"] = _migrate_legacy_sensor_flags(raw)
+                    if isinstance(raw.get("ui_sensors"), dict):
+                        ui_s = dict(cfg["enabled_sensors"])
+                        for spec in SENSOR_CATALOG:
+                            if spec.id in raw["ui_sensors"]:
+                                ui_s[spec.id] = bool(raw["ui_sensors"][spec.id])
+                        cfg["ui_sensors"] = ui_s
+                    else:
+                        cfg["ui_sensors"] = dict(cfg["enabled_sensors"])
+        except Exception as ex:
+            log.error("Config load error (%s): %s", path, ex)
     if not str(cfg.get("device_name") or "").strip():
         cfg["device_name"] = socket.gethostname()
     return cfg
@@ -179,23 +221,41 @@ def load_config(config_path: Path | None = None) -> dict[str, Any]:
 
 def save_config(cfg: dict[str, Any], config_path: Path | None = None) -> Path:
     path = config_path or (get_app_dir() / "config.json")
-    path.parent.mkdir(parents=True, exist_ok=True)
     data = json.dumps(cfg, indent=2, ensure_ascii=False)
-    tmp_path = path.with_name(f".{path.name}.tmp")
-    try:
-        tmp_path.write_text(data, encoding="utf-8")
-        tmp_path.replace(path)
-    except Exception:
-        path.write_text(data, encoding="utf-8")
+    with _CONFIG_LOCK:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=str(path.parent),
+                prefix=f".{path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tf:
+                tf.write(data)
+                tf.flush()
+                tmp_path = Path(tf.name)
+            os.replace(tmp_path, path)
+            tmp_path = None
+        except Exception:
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
+            path.write_text(data, encoding="utf-8")
     return path
 
 
 def update_config(updates: dict[str, Any], config_path: Path | None = None) -> dict[str, Any]:
     """Load config from disk, merge `updates`, save back, and return the updated dict."""
-    disk = load_config(config_path)
-    disk.update(updates)
-    save_config(disk, config_path)
-    return disk
+    with _CONFIG_LOCK:
+        disk = load_config(config_path)
+        disk.update(updates)
+        save_config(disk, config_path)
+        return disk
 
 
 def resolve_identity(cfg: dict[str, Any]) -> dict[str, Any]:

@@ -240,7 +240,7 @@ def build_hyperhdr_device_config(
             "host": host,
             "maxRetry": 60,
             "refreshTime": 15,
-            "restoreOriginalState": True,
+            "restoreOriginalState": False,
             "type": "wled",
         }
     return None
@@ -558,10 +558,28 @@ class HyperHDRManager:
         self._crash_count = 0
         # Apply configured USB/IP transport directly to hyperhdr.db BEFORE spawning
         # so HyperHDR boots directly with the chosen driver (no JSON-RPC auth issues).
-        if self.cfg.get("ambilight_transport") in ("usb", "ip") and self.db_path().is_file():
-            self._write_transport_to_db()
+        need_first_db_apply = False
+        if self.cfg.get("ambilight_transport") in ("usb", "ip"):
+            if self.db_path().is_file():
+                self._write_transport_to_db()
+            else:
+                need_first_db_apply = True
         ok = self._spawn_process()
         if ok:
+            if need_first_db_apply:
+                def _apply_after_db_init() -> None:
+                    for _ in range(20):
+                        if self._stop_event.is_set():
+                            return
+                        if self.db_path().is_file():
+                            time.sleep(0.5)
+                            w_ok, _ = self._write_transport_to_db()
+                            if w_ok:
+                                log.info("Applied initial transport to newly created hyperhdr.db — restarting HyperHDR")
+                                self.restart()
+                            return
+                        time.sleep(0.4)
+                threading.Thread(target=_apply_after_db_init, daemon=True, name="HyperHDRInitDB").start()
             if self._watchdog_thread is None or not self._watchdog_thread.is_alive():
                 self._watchdog_thread = threading.Thread(
                     target=self._watchdog_loop, daemon=True, name="DeskLinkHyperHDR"
@@ -656,11 +674,21 @@ class HyperHDRManager:
                 if orig_ld:
                     lib_dirs.append(orig_ld)
                 env["LD_LIBRARY_PATH"] = ":".join(lib_dirs)
+            stderr_target: Any = subprocess.DEVNULL
+            self._stderr_log_path = data_dir / "hyperhdr.log"
+            self._stderr_fh = None
+            try:
+                if self._stderr_log_path.exists() and self._stderr_log_path.stat().st_size > 2_000_000:
+                    self._stderr_log_path.write_text("", encoding="utf-8")
+                self._stderr_fh = open(self._stderr_log_path, "ab")
+                stderr_target = self._stderr_fh
+            except Exception:
+                stderr_target = subprocess.DEVNULL
             kwargs: dict[str, Any] = {
                 "cwd": str(binary.parent),
                 "env": env,
                 "stdout": subprocess.DEVNULL,
-                "stderr": subprocess.PIPE,
+                "stderr": stderr_target,
             }
             if sys.platform == "win32":
                 kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
@@ -670,6 +698,12 @@ class HyperHDRManager:
                 log.info("Started HyperHDR sidecar (pid=%s, port=%s)", self._proc.pid, self.port)
                 return True
             except Exception as ex:
+                if self._stderr_fh is not None:
+                    try:
+                        self._stderr_fh.close()
+                    except Exception:
+                        pass
+                    self._stderr_fh = None
                 self._last_error = str(ex)
                 log.error("Failed to start HyperHDR: %s", ex)
                 self.state["ambilight_running"] = False
@@ -687,6 +721,8 @@ class HyperHDRManager:
         with self._lock:
             proc = self._proc
             self._proc = None
+            fh = getattr(self, "_stderr_fh", None)
+            self._stderr_fh = None
         if proc is not None and proc.poll() is None:
             try:
                 proc.terminate()
@@ -694,8 +730,14 @@ class HyperHDRManager:
             except Exception:
                 try:
                     proc.kill()
+                    proc.wait(timeout=1.5)
                 except Exception:
                     pass
+        if fh is not None:
+            try:
+                fh.close()
+            except Exception:
+                pass
         self.state["ambilight_running"] = False
         self.state["ambilight_on"] = False
         self.state["ambilight_grabber"] = False
@@ -716,11 +758,12 @@ class HyperHDRManager:
                     proc = self._proc
                     dead = proc is None or proc.poll() is not None
                 if dead:
-                    if proc is not None and proc.stderr is not None:
+                    log_path = getattr(self, "_stderr_log_path", None)
+                    if log_path is not None and log_path.is_file():
                         try:
-                            err_txt = proc.stderr.read().decode("utf-8", errors="ignore").strip()
-                            if err_txt:
-                                self._last_error = err_txt.splitlines()[-1][:160]
+                            tail = log_path.read_bytes()[-4096:].decode("utf-8", errors="ignore").strip()
+                            if tail:
+                                self._last_error = tail.splitlines()[-1][:160]
                                 log.error("HyperHDR exited: %s", self._last_error)
                         except Exception:
                             pass
@@ -895,9 +938,13 @@ class HyperHDRManager:
 
     def on_screen_brightness_change(self, screen_pct: int) -> None:
         """Automatically mirror monitor brightness to LEDs using WLED multiplier/offset/min/max."""
-        if self.enabled and self.state.get("ambilight_sync_brightness", True):
-            mapped = map_wled_brightness(screen_pct, self.cfg)
-            self.set_brightness(mapped)
+        if not self.enabled or not self.state.get("ambilight_sync_brightness", True):
+            return
+        # Never send WLED HTTP brightness (lor:0) while Ambilight is turned off or paused by DPMS/suspend!
+        if not self.state.get("ambilight_on", False) or self.state.get("ambilight_paused_by_display", False):
+            return
+        mapped = map_wled_brightness(screen_pct, self.cfg)
+        self.set_brightness(mapped)
 
     def set_enabled_state(self, on: bool) -> bool:
         if not self.enabled:
@@ -949,10 +996,12 @@ class HyperHDRManager:
         self._effect_stop.set()
         if self.state.get("ambilight_on"):
             self.state["ambilight_paused_by_display"] = True
-        self._client.set_component("LEDDEVICE", False)
+        # Send direct WLED HTTP power-off (lor=2) FIRST so physical strip turns off
+        # immediately before Windows/Linux freezes the network interface!
         wled_ip = self._wled_ip()
         if wled_ip:
             set_wled_http_power(wled_ip, False)
+        self._client.set_component("LEDDEVICE", False)
         self.state["ambilight_on"] = False
         self._publish("ambilight", "OFF", True)
         log.info("Ambilight turned OFF (%s)", reason)

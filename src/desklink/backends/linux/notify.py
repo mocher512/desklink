@@ -12,6 +12,7 @@ import urllib.request
 from pathlib import Path
 
 from desklink.backends.base import NotificationRequest
+from desklink.config import clean_subprocess_env
 from desklink.sound_gen import get_preset_wav
 
 log = logging.getLogger("desklink.linux.notify")
@@ -23,11 +24,11 @@ _URGENCY_BYTE = {"low": "0", "normal": "1", "critical": "2"}
 
 
 def _user_env() -> dict[str, str]:
-    env = os.environ.copy()
-    uid = os.getuid() if hasattr(os, "getuid") else 1000
-    env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{uid}")
-    env.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path=/run/user/{uid}/bus")
-    return env
+    return clean_subprocess_env()
+
+
+def _reap_proc(proc: subprocess.Popen) -> None:
+    threading.Thread(target=proc.wait, daemon=True, name="DeskLinkReap").start()
 
 
 def _store_tag_id(tag: str, nid: int) -> None:
@@ -68,7 +69,7 @@ def show_linux_notification(req: NotificationRequest) -> bool:
                 if req.progress is not None:
                     pct = int(round(max(0.0, min(1.0, req.progress)) * 100))
                     cmd.extend(["-h", f"int32:value:{pct}"])
-            cmd.extend([req.title or "Home Assistant", req.message or ""])
+            cmd.extend(["--", req.title or "Home Assistant", req.message or ""])
 
             if needs_id_tracking:
                 res = subprocess.run(
@@ -90,12 +91,13 @@ def show_linux_notification(req: NotificationRequest) -> bool:
                     return True
                 log.debug("notify-send -p failed (rc=%s), falling back to busctl", res.returncode)
             else:
-                subprocess.Popen(
+                p = subprocess.Popen(
                     cmd,
                     env=env,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                 )
+                _reap_proc(p)
                 return True
         except Exception as ex:
             log.warning("notify-send error: %s", ex)
@@ -131,12 +133,13 @@ def show_linux_notification(req: NotificationRequest) -> bool:
                         _store_tag_id(req.tag, int(m.group(1)))
                     return True
                 return False
-            subprocess.Popen(
+            p = subprocess.Popen(
                 cmd,
                 env=env,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
+            _reap_proc(p)
             return True
         except Exception as ex:
             log.warning("D-Bus Notify error: %s", ex)
